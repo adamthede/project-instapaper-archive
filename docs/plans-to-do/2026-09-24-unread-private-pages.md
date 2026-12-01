@@ -1,6 +1,7 @@
 ---
 title: "The unread corpus, private pages on reading.adamthede.com (study step 6)"
-status: "QA Needed"
+status: "Done"
+completed: "2026-09-25"
 priority: "P2"
 project: "articles"
 created: 2026-09-24
