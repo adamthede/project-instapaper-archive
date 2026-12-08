@@ -1,13 +1,14 @@
 ---
 title: "build_index.py times out under launchd but runs in 4 min by hand"
 type: "plan"
-status: "Queued"
+status: "QA Needed"
 priority: "P2"
 project: "instapaper-archive"
 created: 2026-08-27
 completed:
 effort: "S - diagnose QoS, one plist or pipeline change"
-linked_pr: ""
+linked_issue: "https://github.com/adamthede/project-instapaper-archive/issues/32"
+linked_pr: "https://github.com/adamthede/project-instapaper-archive/pull/33"
 ---
 
 # build_index.py times out under launchd but runs in 4 min by hand
@@ -41,8 +42,36 @@ workload that starves. Terminal runs get user-interactive QoS, hence 4 min.
 4. Or reorder: run build_index FIRST in the pipeline while the 1h budget is
    fresh (does not fix throttling, only masks)
 
+## Update 2026-12-08 (issue #32)
+
+The leg timed out four mornings running, 5 to 8 December, after taking 54 and
+44 minutes on the two good mornings before (3 and 4 December) against an
+18m36s hand run. Issue #32 takes a different route from the candidates above:
+make the walk incremental so a normal night re-reads a handful of files, and
+make a failed leg visible on the site and in the heartbeat. The QoS and
+schedule findings, and any plist change, go to Adam on the PR.
+
+QoS throttling is now measured, not suspected: the same 315 local files parse
+in 3.78 s at normal priority and 1,667.72 s under `taskpolicy -b` on a busy
+machine; an incremental build took 2m42s at normal priority (nothing
+changed) and 44m37s under `taskpolicy -b` (25 files re-read).
+
 ## done_when
 
 - [ ] Root cause confirmed (QoS throttling proven or disproven)
 - [ ] Nightly run completes build_index inside its budget two consecutive nights
 - [ ] No more "re-run it by hand" mornings
+
+## Post-Deploy Checklist
+
+- [ ] After merge, pull main in the main checkout and seed the cache with one
+      hand run: `.venv/bin/python scripts/core/build_index.py` (full, 20 to 30
+      minutes; prints `Mode: full (no cache)`).
+- [ ] The first nightly run after merge finishes its index leg in under 10
+      minutes (`matter-sync.err.log`: "Rebuilding Parquet index" to "Index
+      rebuilt"; the last line names `incremental` and how many files it re-read).
+      Holds with the plist priority change proposed on the PR; under the current
+      background policy a busy morning can still take about 45 minutes.
+- [ ] The second nightly does the same (done_when above).
+- [ ] The nightly heartbeat carries `"index_stale": null` on a good night.
+- [ ] The live home page shows no stale note and its dateline reads today.
