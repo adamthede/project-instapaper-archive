@@ -124,7 +124,7 @@ def stale_note(stale):
 
     Issue #32: for four mornings the site was rebuilt and published from a
     four-day-old index with nothing on it saying so. `stale` is a
-    matter.index_status.Staleness; the approved design is
+    matter.index_status.Staleness; the mockup is
     docs/mockups/2026-12-08-index-stale-note.html.
     """
     if stale is None:

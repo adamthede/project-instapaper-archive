@@ -269,7 +269,7 @@ h1 .wk { color:var(--amber); }
 .provenance { margin-top:10px; color:var(--ink-2); }
 /* The stale-index note (issue #32), drawn only when the last index rebuild
    failed. Rose is the one colour on this site that means "something is
-   wrong"; amber already means data. Approved design:
+   wrong"; amber already means data. Mockup:
    docs/mockups/2026-12-08-index-stale-note.html. */
 .stale { margin-top:16px; max-width:820px; padding:11px 0 12px 14px;
   border-left:2px solid var(--rose); }
