@@ -284,6 +284,47 @@ def test_a_failed_index_leg_fails_the_night_and_names_the_stale_index(main_harne
     assert "timed out" in written["index_stale"]["reason"]
 
 
+def test_a_leg_that_raises_after_a_failed_rebuild_still_names_the_stale_index(
+        main_harness, monkeypatch):
+    """Catches the exception path's heartbeat leaving index_stale out. A site
+    leg that raises after the index leg failed is the worst night: the cockpit
+    must still see that the index is behind, not only that something threw."""
+    exporter, hb = main_harness
+    _clock(monkeypatch, GOOD, LAST_FAIL)
+    index_status.record_success(exporter.INDEX_PATH, mode="incremental")
+
+    def times_out(_root):
+        index_status.record_failure(exporter.INDEX_PATH, "build_index.py timed out after 1h")
+        return False
+
+    def raises(_root):
+        raise RuntimeError("site generator blew up")
+
+    monkeypatch.setattr(exporter.sync_module, "rebuild_index", times_out)
+    monkeypatch.setattr(exporter.sync_module, "rebuild_site", raises)
+    with pytest.raises(RuntimeError):
+        exporter.main()
+    written = json.loads(hb.read_text())
+    assert written["outcome"] == "fail"
+    assert written["index_stale"]["last_rebuilt"] == GOOD
+
+
+def test_an_unreadable_status_never_costs_the_night_its_heartbeat(main_harness, monkeypatch):
+    """Catches a status read that raises taking the heartbeat write with it:
+    the night would keep yesterday's heartbeat, which says ok."""
+    exporter, hb = main_harness
+    monkeypatch.setattr(exporter.sync_module, "rebuild_index", lambda _r: True)
+
+    def boom(_path):
+        raise RuntimeError("status file from the future")
+
+    monkeypatch.setattr(exporter.sync_module.index_status, "staleness", boom)
+    monkeypatch.setattr(exporter.sync_module, "index_rebuild_owed", lambda _p: False)
+    assert exporter.main() == 0
+    written = json.loads(hb.read_text())
+    assert written["outcome"] == "ok" and written["index_stale"] is None
+
+
 def test_a_good_night_reports_no_stale_index(main_harness, monkeypatch):
     """Catches index_stale being filled in on a night the index is current."""
     exporter, hb = main_harness
