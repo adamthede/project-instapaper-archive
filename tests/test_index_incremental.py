@@ -274,28 +274,39 @@ def test_an_incremental_run_with_nothing_changed_rewrites_the_same_bytes(vault):
 # when the cache cannot be trusted
 # ---------------------------------------------------------------------------
 
-def test_a_cache_written_by_a_different_parser_forces_a_full_rebuild(vault, parses):
-    """Catches the fingerprint never being compared. A cache built by an older
-    parse_article (or older textstat/frontmatter) holds records the current
-    code would not produce, so reusing them would make the index disagree with
-    a full rebuild."""
+def test_a_cache_written_by_a_different_parser_forces_a_full_rebuild(vault, parses,
+                                                                     monkeypatch):
+    """Catches the fingerprint never being compared, or the parser's source
+    left out of it. A cache built by an older parse_article holds records the
+    current code would not produce, so reusing them would make the index
+    disagree with a full rebuild. The change is made the way an edit to
+    parse_article makes it: in the running code, not in the stored cache."""
     build_index.build_index()
-    with open(_cache(), "rb") as fh:
-        blob = pickle.load(fh)
-    blob["fingerprint"] = dict(blob["fingerprint"], parser="0" * 64)
-    with open(_cache(), "wb") as fh:
-        pickle.dump(blob, fh)
+    monkeypatch.setattr(build_index, "_PARSER_SOURCE_SHA", "0" * 64)
     parses.clear()
     build_index.build_index()
     assert len(parses) == 7
 
 
-def test_a_cache_with_a_different_format_version_forces_a_full_rebuild(vault, parses):
-    """Catches the format version being left out of the fingerprint."""
+def test_a_cache_with_a_different_format_version_forces_a_full_rebuild(vault, parses,
+                                                                       monkeypatch):
+    """Catches the format version being left out of the fingerprint. Bumped in
+    the running code, as a developer changing the cache's shape would; editing
+    the stored blob instead would pass with the key missing from the code."""
+    build_index.build_index()
+    monkeypatch.setattr(build_index, "CACHE_FORMAT", build_index.CACHE_FORMAT + 1)
+    parses.clear()
+    build_index.build_index()
+    assert len(parses) == 7
+
+
+def test_a_cache_whose_stored_fingerprint_was_altered_is_not_trusted(vault, parses):
+    """Catches the stored fingerprint never being compared against the current
+    one (the comparison itself, separate from what goes into it)."""
     build_index.build_index()
     with open(_cache(), "rb") as fh:
         blob = pickle.load(fh)
-    blob["fingerprint"] = dict(blob["fingerprint"], format=-1)
+    blob["fingerprint"] = dict(blob["fingerprint"], textstat="(0, 0, 0)")
     with open(_cache(), "wb") as fh:
         pickle.dump(blob, fh)
     parses.clear()
