@@ -106,6 +106,48 @@ def safe_url(url):
     return e(u) if u.lower().startswith(SAFE_SCHEMES) else ""
 
 
+def _local_date(moment):
+    """A stored UTC instant as the calendar date it was here."""
+    return moment.astimezone().date()
+
+
+def stale_as_of(stale):
+    """The date the page's numbers are as of when the index is behind: the
+    last good rebuild, in the dateline's own style ("4 December 2026")."""
+    if stale is None or stale.last_rebuilt is None:
+        return None
+    return _local_date(stale.last_rebuilt).strftime("%-d %B %Y")
+
+
+def stale_note(stale):
+    """The home page's "index last rebuilt on" note, or "" when current.
+
+    Issue #32: for four mornings the site was rebuilt and published from a
+    four-day-old index with nothing on it saying so. `stale` is a
+    matter.index_status.Staleness; the approved design is
+    docs/mockups/2026-12-08-index-stale-note.html.
+    """
+    if stale is None:
+        return ""
+    since = _local_date(stale.failing_since)
+    if stale.last_rebuilt is not None:
+        built = _local_date(stale.last_rebuilt)
+        since_text = since.strftime("%-d %B" if since.year == built.year else "%-d %B %Y")
+        head = (f"Index last rebuilt {built.strftime('%-d %B %Y')} &nbsp;&middot;&nbsp; "
+                f"failing since {e(since_text)}")
+        body = ("The nightly index rebuild has not finished since then, so every count and "
+                f"chart on this page stops on {built.strftime('%-d %B')}. It clears itself "
+                "on the next good rebuild.")
+    else:
+        head = f"Index rebuild failing since {since.strftime('%-d %B %Y')}"
+        body = ("Every count and chart on this page comes from an older index. It clears "
+                "itself on the next good rebuild.")
+    return (f'    <div class="stale" role="status">\n'
+            f'      <span class="sk num">{head}</span>\n'
+            f'      <span class="sd">{body}</span>\n'
+            f'    </div>\n')
+
+
 def weeks_index_href(depth):
     """Where the weeks index lives, from a page `depth` directories down.
 

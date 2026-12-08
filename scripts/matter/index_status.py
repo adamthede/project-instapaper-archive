@@ -49,6 +49,13 @@ def _parse(value) -> datetime | None:
     return moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)
 
 
+def _int(value, default=0) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
 def read(index_path) -> dict:
     """The status, or {} when there is none or it will not parse.
 
@@ -90,13 +97,13 @@ def record_failure(index_path, reason: str) -> dict:
     """A failed attempt. `since` is the first failure after the last success,
     so a run of bad nights reads as one outage rather than only the latest."""
     data = read(index_path)
-    previous = data.get("last_failure") or {}
+    previous = data.get("last_failure") if isinstance(data.get("last_failure"), dict) else {}
     now = _now()
     data["last_failure"] = {
         "at": now,
         "since": previous.get("since") or now,
         "reason": str(reason)[:300],
-        "attempts": int(previous.get("attempts") or 0) + 1,
+        "attempts": _int(previous.get("attempts")) + 1,
     }
     _write(index_path, data)
     return data
@@ -150,5 +157,5 @@ def staleness(index_path) -> Staleness | None:
         failing_since=_parse(failure.get("since")) or last_attempt,
         last_attempt=last_attempt,
         reason=str(failure.get("reason") or "unknown"),
-        attempts=int(failure.get("attempts") or 1),
+        attempts=_int(failure.get("attempts"), 1),
     )

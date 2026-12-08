@@ -30,6 +30,10 @@ from urllib.parse import urlparse
 import frontmatter
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+# scripts/ for the index status file the nightly writes (matter/ is standard
+# library only). After site/, so nothing there can shadow a site module.
+sys.path.insert(1, str(Path(__file__).resolve().parents[1] / "scripts"))
+from matter import index_status  # noqa: E402
 import corpus as corpus_mod  # noqa: E402
 import cover  # noqa: E402
 import deepdives  # noqa: E402
@@ -210,7 +214,7 @@ def fmt_range(meta):
 STYLE = """
 :root { --bg:#1c1917; --bg-raise:#292524; --ink:#e7e5e4; --ink-2:#a8a29e;
   --ink-3:#78716c; --ink-4:#57504c; --rule:#44403c; --rule-2:#302b28;
-  --amber:#fbbf24; --amber-dim:#92700c; --brand:#FF8F3B;
+  --amber:#fbbf24; --amber-dim:#92700c; --brand:#FF8F3B; --rose:#fb7185;
   --mono:ui-monospace,"SF Mono",Menlo,Consolas,monospace;
   --serif:Charter,"Bitstream Charter","Iowan Old Style","Palatino Linotype",Palatino,Georgia,serif; }
 * { margin:0; padding:0; box-sizing:border-box; }
@@ -263,6 +267,16 @@ h1 { font-size:56px; font-weight:200; letter-spacing:-.02em; margin-top:10px; }
 h1 .wk { color:var(--amber); }
 .daterange { margin-top:6px; color:var(--ink-2); font-size:15px; }
 .provenance { margin-top:10px; color:var(--ink-2); }
+/* The stale-index note (issue #32), drawn only when the last index rebuild
+   failed. Rose is the one colour on this site that means "something is
+   wrong"; amber already means data. Approved design:
+   docs/mockups/2026-12-08-index-stale-note.html. */
+.stale { margin-top:16px; max-width:820px; padding:11px 0 12px 14px;
+  border-left:2px solid var(--rose); }
+.stale .sk { display:block; font-family:var(--mono); font-size:11.5px;
+  letter-spacing:.1em; text-transform:uppercase; color:var(--rose); }
+.stale .sd { display:block; margin-top:5px; font-family:var(--mono);
+  font-size:10.5px; line-height:1.7; letter-spacing:.02em; color:var(--ink-2); }
 .stats { display:flex; gap:40px; flex-wrap:wrap; padding:32px 0;
   border-bottom:1px solid var(--rule); }
 .stat .v { font-size:40px; font-weight:200; }
@@ -622,7 +636,7 @@ def render_hero(corpus_data):
 
 
 def render_index(weeks, year_pages=(), facets=False, excluded=0,
-                 corpus_data=None, facet_names=(), depth=0, canonical=""):
+                 corpus_data=None, facet_names=(), depth=0, canonical="", stale=None):
     """The weeks index - the page that was the whole site until 2026-09-08.
 
     It moved from `/` to `/weeks/` when the cover took the root, and `depth`
@@ -808,11 +822,15 @@ def render_index(weeks, year_pages=(), facets=False, excluded=0,
 """
         weeks_line = ""
 
+    # Only where this page prints the index's totals: with no corpus hero the
+    # page holds nothing from the index for the note to qualify.
+    note = htmlkit.stale_note(stale) if corpus_data is not None and len(corpus_data) else ""
+
     body = f"""  <header>
     <span class="label kicker">{e(DOMAIN)}</span>
     <h1>{e(SITE_TITLE)}</h1>
     <div class="daterange">Weekly syntheses of one reader's article diet, {first["week"]} — {last["week"]}, written by a local model from the reading archive.</div>
-  </header>
+{note}  </header>
 
 {hero}{weeks_line}
   <section>
@@ -1150,6 +1168,15 @@ def generate(synthesis_dir, out_dir, index_path=None, unread_paths=None):
             + trends.TRENDS_STYLE + vocabulary.VOCAB_STYLE
             + unread_mod.UNREAD_STYLE, encoding="utf-8")
         corpus_data = load_corpus_or_none(index_path)
+        # Whether the nightly's last index rebuild failed (issue #32). The site
+        # still builds from the last good index - that is the point of keeping
+        # it - but the home page then says how old it is instead of printing
+        # the numbers "as of" today.
+        stale = index_status.staleness(index_path) if corpus_data is not None else None
+        if stale is not None:
+            print(f"index is stale: last rebuilt {stale.as_dict()['last_rebuilt']}, "
+                  f"failing since {stale.as_dict()['failing_since']} "
+                  f"({stale.reason}); the home page says so")
         # Before any row is installed: /unread/ is a row item now.
         unread_data = prepare_unread(unread_paths, index_path)
         unread_keys = {"unread"} if unread_data else set()
@@ -1224,7 +1251,10 @@ def generate(synthesis_dir, out_dir, index_path=None, unread_paths=None):
             excluded=len(pre_epoch), facet_names=facet_names,
             corpus_data=corpus_data if year_pages else None,
             depth=1 if covered else 0,
-            canonical=f"https://{DOMAIN}/weeks/" if covered else "")
+            canonical=f"https://{DOMAIN}/weeks/" if covered else "",
+            # The note goes on the home page only, as the mockup proposes:
+            # this page is the home page exactly when there is no cover.
+            stale=None if covered else stale)
         if year_pages:
             (tmp / "years" / "index.html").write_text(
                 render_years_index(corpus_data, weeks, year_pages),
@@ -1237,7 +1267,7 @@ def generate(synthesis_dir, out_dir, index_path=None, unread_paths=None):
                     deep_dives={"years": len(year_pages),
                                 "facets": len(facet_names),
                                 "total": len(year_pages) + len(facet_names)},
-                    site_title=SITE_TITLE, domain=DOMAIN),
+                    site_title=SITE_TITLE, domain=DOMAIN, stale=stale),
                 encoding="utf-8")
         else:
             (tmp / "index.html").write_text(index_html, encoding="utf-8")

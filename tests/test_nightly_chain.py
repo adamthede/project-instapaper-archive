@@ -167,13 +167,20 @@ class _Args:
 
 
 @pytest.fixture
-def exporter(monkeypatch):
-    """The real CLI module, with each leg swappable."""
+def exporter(monkeypatch, tmp_path):
+    """The real CLI module, with each leg swappable.
+
+    INDEX_PATH is pointed into tmp_path: the chain now reads the index's
+    status file (issue #32) to decide whether a rebuild is owed and what the
+    heartbeat says, and a test must never read the real one - in the main
+    checkout it exists, and would make these results depend on last night.
+    """
     import importlib.util
     path = Path(__file__).resolve().parents[1] / "scripts" / "core" / "export_matter_to_archive.py"
     spec = importlib.util.spec_from_file_location("exporter_under_test", path)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
+    monkeypatch.setattr(mod, "INDEX_PATH", tmp_path / "data" / "archive_index.parquet")
     return mod
 
 

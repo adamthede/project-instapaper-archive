@@ -32,6 +32,8 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
+# The index build_index.py writes; its status file sits beside it.
+INDEX_PATH = REPO_ROOT / "data" / "archive_index.parquet"
 
 from matter import sync as sync_module  # noqa: E402
 import freshness  # noqa: E402
@@ -186,7 +188,13 @@ def run_post_sync_legs(args, result) -> dict:
         # that distinction here would be a lie.
         legs["enrich"] = "wrote" if enriched_any else "no-writes"
 
-    if args.rebuild_index and not args.dry_run and (result.new or result.updated or enriched_any):
+    # Gated on real changes, plus one more reason: a rebuild that failed and
+    # has not succeeded since is owed, whether or not tonight wrote anything.
+    # Otherwise a quiet night after a failure leaves the index (and the stale
+    # note on the site) in place until the next new article.
+    if args.rebuild_index and not args.dry_run and (
+            result.new or result.updated or enriched_any
+            or sync_module.index_rebuild_owed(INDEX_PATH)):
         legs["rebuild_index"] = "ok" if sync_module.rebuild_index(REPO_ROOT) else "fail"
 
     site_ok = True
@@ -325,6 +333,10 @@ def main(argv=None) -> int:
         raise
 
     result.legs = legs
+    # What the site is serving, in the channel the cockpit reads: the last
+    # good rebuild and the outage since, or None when the index is current.
+    stale = sync_module.index_status.staleness(INDEX_PATH)
+    result.index_stale = stale.as_dict() if stale else None
     leg_failed = any(v.startswith("fail") for v in legs.values())
     if leg_failed:
         result.outcome = "fail"
