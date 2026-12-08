@@ -1,16 +1,56 @@
 #!/usr/bin/env python3
+"""Compile the vault's Markdown into data/archive_index.parquet.
+
+    .venv/bin/python scripts/core/build_index.py          # incremental (the default)
+    .venv/bin/python scripts/core/build_index.py --full   # re-read every file
+
+Incremental since 2026-12-08 (issue #32). The nightly leg timed out at its
+one-hour limit on 5, 6, 7 and 8 Dec 2026 re-reading ~18,500 files over SMB to
+pick up a few dozen changes. Each file's PARSED record (what parse_article
+returns, before dedupe, the entity scrub and the taxonomy join) is cached in
+data/archive_index.cache.pickle, keyed by the file's path, size and mtime in
+nanoseconds. A run re-reads only files that are new or whose size or mtime
+moved, reuses the rest, drops files that are gone, and then runs the whole
+post-processing over the full record set exactly as a full build does. The
+output is byte-for-byte the index a full rebuild of the same vault writes;
+tests/test_index_incremental.py holds that.
+
+The cache is thrown away, and the run is a full rebuild, whenever it cannot be
+trusted: --full, no cache, a cache that will not load, or a fingerprint that
+differs (cache format, the vault path, parse_article's own source, and the
+versions of the libraries that shape a record). It is checkpointed as the walk
+goes, so a run killed at the leg's timeout still leaves the next run less to
+do instead of starting from zero every night.
+
+Exit codes: 0 index written, 1 nothing to index (written nowhere), 2 vault not
+mounted (refused, nothing touched).
+"""
+import argparse
+import hashlib
+import inspect
+import json
 import os
+import pickle
 import sys
+import tempfile
+import time
 import pandas as pd
 import frontmatter
 from pathlib import Path
 from datetime import datetime
 import textstat
+import yaml
 from dotenv import load_dotenv
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import entity_hygiene  # noqa: E402
 import taxonomy  # noqa: E402
+
+# The status file is shared with the nightly leg and the site generator, so it
+# lives on the light side of the one-way dependency: matter/ is standard
+# library only and import-safe anywhere; this module is the heavy side.
+sys.path.insert(1, str(Path(__file__).resolve().parents[1]))
+from matter import index_status  # noqa: E402
 
 # Load environment variables from .env if present
 load_dotenv()
@@ -185,6 +225,110 @@ def parse_article(file_path):
         print(f"Error parsing {file_path.name}: {e}")
         return None
 
+
+# ---------------------------------------------------------------------------
+# the per-file cache (issue #32)
+# ---------------------------------------------------------------------------
+
+# Bump when the cache's own layout changes. Changes to what a record CONTAINS
+# need no bump: parse_article's source is part of the fingerprint below.
+CACHE_FORMAT = 1
+# How often the walk saves its progress, so a killed run is not wasted. A save
+# pickles the whole cache (~18,500 records), well under a second on local disk.
+CHECKPOINT_SECONDS = 60
+
+# Captured at import, from the function as written, so that wrapping
+# parse_article (a test spy, a profiler) does not look like a parser change.
+_PARSER_SOURCE_SHA = hashlib.sha256(inspect.getsource(parse_article).encode()).hexdigest()
+
+
+def cache_path_for(index_path):
+    index_path = Path(index_path)
+    return index_path.with_name(index_path.stem + ".cache.pickle")
+
+
+def status_path_for(index_path):
+    return index_status.status_path(index_path)
+
+
+def cache_fingerprint():
+    """Everything that decides what parse_article returns for a given file.
+
+    A record depends on the file's bytes (the cache key covers those), its
+    absolute path (file_path, and the title fallback), the parser's code and
+    the libraries it calls. If any of these differ, the cached records are not
+    what a full rebuild would produce, and the cache is discarded.
+    """
+    return {
+        "format": CACHE_FORMAT,
+        "vault": str(VAULT_PATH),
+        "parser": _PARSER_SOURCE_SHA,
+        "python": f"{sys.version_info.major}.{sys.version_info.minor}",
+        "frontmatter": getattr(frontmatter, "__version__", "?"),
+        "yaml": getattr(yaml, "__version__", "?"),
+        "textstat": str(getattr(textstat, "__version__", "?")),
+    }
+
+
+def load_cache(path, fingerprint):
+    """(entries, None) for a usable cache, or ({}, why-not) for anything else.
+
+    `entries` maps a file's absolute path to (size, mtime_ns, record). Pickle
+    because a record holds whatever YAML produced - dates, lists, ints, None -
+    and the equality claim needs them back exactly; JSON would turn a date into
+    a string and break it. The file is written by this script into the
+    gitignored data/ directory and read only by it.
+    """
+    path = Path(path)
+    if not path.exists():
+        return {}, "no cache"
+    try:
+        with open(path, "rb") as fh:
+            blob = pickle.load(fh)
+    except Exception as exc:  # noqa: BLE001 - a bad cache costs time, never the index
+        return {}, f"cache unreadable ({type(exc).__name__})"
+    if not isinstance(blob, dict) or not isinstance(blob.get("entries"), dict):
+        return {}, "cache malformed"
+    if blob.get("fingerprint") != fingerprint:
+        theirs = blob.get("fingerprint") if isinstance(blob.get("fingerprint"), dict) else {}
+        moved = sorted(k for k in set(fingerprint) | set(theirs)
+                       if fingerprint.get(k) != theirs.get(k))
+        return {}, f"cache fingerprint differs ({', '.join(moved) or 'shape'})"
+    return blob["entries"], None
+
+
+def save_cache(path, fingerprint, entries):
+    """Atomically: a kill mid-save leaves the previous cache, never half of one."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handle, temp = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.",
+                                    suffix=".tmp")
+    try:
+        with os.fdopen(handle, "wb") as fh:
+            pickle.dump({"fingerprint": fingerprint, "entries": entries}, fh,
+                        protocol=pickle.HIGHEST_PROTOCOL)
+        os.replace(temp, path)
+    except BaseException:
+        Path(temp).unlink(missing_ok=True)
+        raise
+
+
+def _write_index(df, index_path):
+    """Atomically, for the same reason as the cache: the site and the nightly's
+    dedupe both read whatever is at this path, so a torn write (the leg's kill,
+    a full disk) must leave the last good index rather than half a file."""
+    index_path = Path(index_path)
+    handle, temp = tempfile.mkstemp(dir=str(index_path.parent),
+                                    prefix=f".{index_path.name}.", suffix=".tmp")
+    os.close(handle)
+    try:
+        df.to_parquet(temp)
+        os.replace(temp, index_path)
+    except BaseException:
+        Path(temp).unlink(missing_ok=True)
+        raise
+
+
 def _norm_title_key(t):
     import re as _re
     return _re.sub(r"[^a-z0-9]+", " ", str(t or "").lower()).strip()
@@ -251,12 +395,27 @@ def dedupe_articles(df):
     return df.reset_index(drop=True)
 
 
-def build_index():
+def build_index(full=False):
+    """Build the index. Returns an exit code (see the module docstring)."""
+    started = time.monotonic()
     print(f"Scanning vault at: {VAULT_PATH}")
 
+    # Rebuilding against a vault that is not there would compile an empty
+    # index over the real one. Refused before anything is read or written -
+    # and with a non-zero exit, where it used to print and return 0.
     if not VAULT_PATH.exists():
         print(f"Error: Vault path not found: {VAULT_PATH}")
-        return
+        return 2
+
+    cache_path = cache_path_for(INDEX_PATH)
+    fingerprint = cache_fingerprint()
+    if full:
+        cached, why_full = {}, "--full"
+    else:
+        cached, why_full = load_cache(cache_path, fingerprint)
+    mode = "full" if why_full else "incremental"
+    print(f"Mode: {mode}" + (f" ({why_full})" if why_full else
+                             f" ({len(cached)} cached records)"))
 
     records = []
     # Scan for markdown files, excluding macOS resource fork files (._*) and
@@ -275,19 +434,67 @@ def build_index():
     ]
     print(f"Found {len(files)} Markdown files.")
 
+    # Records are assembled in walk order whichever path each one takes, so the
+    # frame - and everything dedupe decides from row order - is the one a full
+    # build would make. `kept` is the cache this run will leave behind: only
+    # files seen in this walk, so a deleted file drops out of both.
+    kept = {}
+    reparsed = reused = 0
+    dirty = False
+    last_save = time.monotonic()
     for i, file_path in enumerate(files):
         if i % 100 == 0:
             print(f"Processed {i}/{len(files)}...")
 
-        data = parse_article(file_path)
+        key = str(file_path)
+        # stat BEFORE reading: a file that changes between the two is cached
+        # under its older stat, so the next run sees the move and re-reads it.
+        # The other order would cache old content under the new stat for good.
+        try:
+            st = file_path.stat()
+            stamp = (st.st_size, st.st_mtime_ns)
+        except OSError:
+            stamp = None
+        hit = cached.get(key)
+        if stamp is not None and hit is not None and (hit[0], hit[1]) == stamp:
+            data = hit[2]
+            reused += 1
+            kept[key] = hit
+        else:
+            data = parse_article(file_path)
+            reparsed += 1
+            # A failed parse is never cached. parse_article swallows every
+            # exception, a transient SMB read error included, so caching its
+            # None would hide a good article until the file next changed.
+            if data is not None and stamp is not None:
+                kept[key] = (stamp[0], stamp[1], data)
+                dirty = True
         if data:
             records.append(data)
 
+        if dirty and time.monotonic() - last_save >= CHECKPOINT_SECONDS:
+            # Checkpoint: what this run has parsed so far, plus every older
+            # entry not yet revisited. Each entry carries its own stat, so a
+            # partial cache is as trustworthy as a whole one.
+            save_cache(cache_path, fingerprint, {**cached, **kept})
+            dirty, last_save = False, time.monotonic()
+
     print(f"Successfully parsed {len(records)} articles.")
+    removed = sum(1 for key in cached if key not in kept)
+    print(f"Re-read {reparsed} of {len(files)} files, reused {reused}, "
+          f"{removed} cached files gone.")
 
     if not records:
+        # An empty mount point (the share dropped, the directory left behind)
+        # lands here. Writing nothing - not the index, not the cache - keeps
+        # the last good index and the cache that will rebuild it quickly.
         print("No records found. Exiting.")
-        return
+        return 1
+
+    # Saved before any post-processing touches the records: the scrub and the
+    # taxonomy join work on the frame, and nothing they do may leak back into
+    # what the next run reuses.
+    save_cache(cache_path, fingerprint, kept)
 
     df = pd.DataFrame(records)
 
@@ -326,10 +533,34 @@ def build_index():
 
     # Save
     DATA_DIR.mkdir(exist_ok=True)
-    df.to_parquet(INDEX_PATH)
-    print(f"Index saved to {INDEX_PATH}")
+    _write_index(df, INDEX_PATH)
+    seconds = round(time.monotonic() - started, 1)
+    index_status.record_success(
+        INDEX_PATH, mode=mode, reason=why_full, files=len(files), reparsed=reparsed,
+        reused=reused, removed=removed, rows=len(df), seconds=seconds)
+    # The last line is the one the nightly logs, so it carries the run's shape.
+    print(f"Index saved to {INDEX_PATH} ({mode}: re-read {reparsed} of "
+          f"{len(files)} files, {len(df)} rows, {seconds}s)")
+    return 0
+
+
+def main(argv=None):
+    global INDEX_PATH, DATA_DIR
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser.add_argument("--full", action="store_true",
+                        help="Ignore the cache and re-read every file.")
+    parser.add_argument("--index", type=Path, default=None,
+                        help="Write the index (and its cache and status file, beside "
+                             f"it) here instead of {INDEX_PATH}. For comparing builds "
+                             "without touching the live index.")
+    args = parser.parse_args(argv)
+    if args.index is not None:
+        INDEX_PATH = args.index.expanduser().resolve()
+        DATA_DIR = INDEX_PATH.parent
+    return build_index(full=args.full)
+
 
 if __name__ == "__main__":
-    build_index()
+    sys.exit(main())
 
 
