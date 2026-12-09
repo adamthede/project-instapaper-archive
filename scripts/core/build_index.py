@@ -19,8 +19,10 @@ The cache is thrown away, and the run is a full rebuild, whenever it cannot be
 trusted: --full, no cache, a cache that will not load or is the wrong shape, a
 cache that is a symlink or belongs to another user (unpickling runs code), or
 a fingerprint that differs (cache format, the vault path, parse_article's own
-source, the Python version, and the installed versions of python-frontmatter,
-PyYAML, textstat, pyphen and nltk). A single malformed entry costs one re-read.
+source, the Python version, the installed versions of python-frontmatter,
+PyYAML, textstat, pyphen and nltk, and the size and mtime of nltk's cmudict
+corpus, which textstat counts syllables from). A single malformed entry costs
+one re-read.
 It is checkpointed as the walk goes, so a run killed at the leg's timeout still
 leaves the next run less to do instead of starting from zero every night; a
 kill also leaves its temp files behind, and the next build sweeps any of this
@@ -291,6 +293,34 @@ def _distribution_version(name):
         return f"unreadable ({type(exc).__name__})"
 
 
+def _cmudict_stamp():
+    """Size and mtime of nltk's cmudict corpus, or why there is none.
+
+    textstat counts syllables from it (and so grade_level), downloading it into
+    ~/nltk_data on first use; nltk's version number does not cover that data.
+    This only looks: a lookup miss here must not trigger the download.
+    """
+    try:
+        import nltk
+        found = nltk.data.find("corpora/cmudict")
+    except LookupError:
+        return "not present"
+    except Exception as exc:  # noqa: BLE001 - a fingerprint field must not cost the index
+        return f"unreadable ({type(exc).__name__})"
+    location = (getattr(found, "path", None)
+                or getattr(getattr(found, "zipfile", None), "filename", None))
+    if not location:
+        return "unreadable (no path)"
+    target = Path(location)
+    if target.is_dir():
+        target = target / "cmudict"
+    try:
+        st = target.stat()
+    except OSError as exc:
+        return f"unreadable ({type(exc).__name__})"
+    return f"{st.st_size}:{st.st_mtime_ns}"
+
+
 def cache_fingerprint():
     """Everything that decides what parse_article returns for a given file.
 
@@ -306,6 +336,7 @@ def cache_fingerprint():
         "python": f"{sys.version_info.major}.{sys.version_info.minor}",
         "libraries": {name: _distribution_version(name)
                       for name in FINGERPRINT_DISTRIBUTIONS},
+        "cmudict": _cmudict_stamp(),
     }
 
 

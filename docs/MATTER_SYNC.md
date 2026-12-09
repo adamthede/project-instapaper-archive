@@ -806,7 +806,8 @@ re-reads a handful of files instead of all ~17,000. `--full` ignores the cache
 and re-reads everything. The cache is discarded on its own - a full rebuild,
 logged as `Mode: full (cache fingerprint differs ...)` - whenever the parser's
 code, the vault path, the Python version, or the installed version of
-python-frontmatter, PyYAML, textstat, pyphen or nltk changes. It is also
+python-frontmatter, PyYAML, textstat, pyphen or nltk changes, or nltk's
+cmudict corpus (textstat's syllable dictionary, in `~/nltk_data`) does. It is also
 ignored if it is a symlink or belongs to another user, since loading a pickle
 runs code. The output is the same, byte for byte, as a full rebuild. The one
 thing the size-and-mtime key cannot see is a file rewritten to the same size

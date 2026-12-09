@@ -668,3 +668,46 @@ def test_a_cache_owned_by_another_user_is_not_loaded(vault, parses, monkeypatch)
     parses.clear()
     assert build_index.build_index() == 0
     assert len(parses) == 7, "another user's cache was trusted"
+
+
+def _cmudict_at(monkeypatch, found):
+    """Point nltk's resource lookup for the cmudict corpus at `found` (a
+    directory, or an exception to raise). Only the fingerprint looks it up
+    again: by the time this is called the first build has already loaded the
+    real corpus into textstat, so the records themselves are unaffected."""
+    import nltk
+    real = nltk.data.find
+
+    def find(name, *a, **k):
+        if name == "corpora/cmudict":
+            if isinstance(found, BaseException):
+                raise found
+            return nltk.data.FileSystemPathPointer(str(found))
+        return real(name, *a, **k)
+
+    monkeypatch.setattr(nltk.data, "find", find)
+    monkeypatch.setattr(nltk, "download",
+                        lambda *a, **k: pytest.fail("the fingerprint downloaded a corpus"))
+
+
+def test_a_different_cmudict_corpus_discards_the_cache(vault, parses, monkeypatch, tmp_path):
+    """Catches the syllable dictionary being left out. textstat counts
+    syllables (and so grade_level) from nltk's cmudict corpus, which it
+    downloads into ~/nltk_data on first use; that data is not covered by
+    nltk's version, so a re-download or a second copy earlier on nltk's path
+    must cost a full rebuild."""
+    build_index.build_index()
+    corpus = tmp_path / "nltk_data" / "corpora" / "cmudict"
+    corpus.mkdir(parents=True)
+    (corpus / "cmudict").write_text("A  AH0\n")
+    _cmudict_at(monkeypatch, corpus)
+    parses.clear()
+    build_index.build_index()
+    assert len(parses) == 7, f"a different corpus reused {7 - len(parses)} cached records"
+
+
+def test_a_missing_cmudict_corpus_is_fingerprinted_without_a_download(vault, monkeypatch):
+    """Catches the fingerprint fetching the corpus (textstat would download it
+    on a lookup miss; the fingerprint must only look) or raising."""
+    _cmudict_at(monkeypatch, LookupError("Resource cmudict not found."))
+    assert build_index.cache_fingerprint()["cmudict"] == "not present"
