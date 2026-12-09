@@ -51,7 +51,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import mapping
+from . import index_status, mapping
 from .api import MatterClient
 from .credentials import load_token, looks_like_matter_token, redact, token_path
 from .errors import MatterAuthError, MatterError, MatterForbiddenError, VaultNotFoundError
@@ -142,6 +142,10 @@ class SyncResult:
     # rebuild_site / deploy). The heartbeat carries these so the cockpit can
     # say WHICH leg failed, not just that the night did.
     legs: dict = field(default_factory=dict)
+    # When the index is behind: its last good rebuild and the outage since
+    # (index_status.Staleness.as_dict()), else None. legs["rebuild_index"]
+    # only says tonight's attempt failed; this says what the site is serving.
+    index_stale: dict | None = None
 
     def as_dict(self) -> dict:
         return {
@@ -167,6 +171,7 @@ class SyncResult:
             "error": self.error_message,
             "error_examples": self.error_examples,
             "legs": self.legs,
+            "index_stale": self.index_stale,
         }
 
 
@@ -885,6 +890,35 @@ def enrich_local(repo_root: Path) -> bool:
         return False
 
 
+def index_path_for(repo_root: Path) -> Path:
+    """Where build_index.py writes the index, and so where its status lives."""
+    return Path(repo_root) / "data" / "archive_index.parquet"
+
+
+def _record_index_failure(repo_root: Path, reason: str) -> None:
+    """Note a failed rebuild beside the index, for the site and the heartbeat.
+
+    build_index.py records its own successes, but it cannot record its own
+    timeout - this leg kills it with SIGKILL - so every failure is recorded
+    here. Best-effort: a status file that cannot be written must not turn one
+    failed leg into a crash that skips the heartbeat.
+    """
+    try:
+        index_status.record_failure(index_path_for(repo_root), reason)
+    except OSError as exc:
+        log.warning("Could not record the index failure: %s", exc)
+
+
+def index_rebuild_owed(index_path: Path) -> bool:
+    """True when the last index rebuild failed and none has succeeded since.
+
+    The leg only runs on nights the sync wrote something. Without this, a
+    failed rebuild followed by a quiet night would leave the index - and the
+    stale note on the site - in place until the next new article.
+    """
+    return index_status.staleness(index_path) is not None
+
+
 def rebuild_index(repo_root: Path) -> bool:
     """Run build_index.py so the dashboard sees the new articles.
 
@@ -892,10 +926,15 @@ def rebuild_index(repo_root: Path) -> bool:
     pandas, pyarrow and python-frontmatter, and the interpreter that runs this
     sync under launchd has neither pyarrow nor frontmatter. The repo virtualenv
     does.
+
+    Every way this returns False is also recorded in the index's status file
+    (matter/index_status.py), which is what puts the "index last rebuilt on"
+    note on the site: a failed leg fails visibly, not just in this log.
     """
     script = repo_root / "scripts" / "core" / "build_index.py"
     if not script.exists():
         log.error("Cannot rebuild index: %s not found", script)
+        _record_index_failure(repo_root, "build_index.py not found")
         return False
 
     # Rebuilding against a vault that is not there would compile an empty index
@@ -907,11 +946,13 @@ def rebuild_index(repo_root: Path) -> bool:
             "The Markdown files are safe; re-run build_index.py once the drive is mounted.",
             vault,
         )
+        _record_index_failure(repo_root, "refused: the vault was not available")
         return False
 
     interpreter = _venv_python(repo_root, allow_current=True)
     if interpreter is None:
         log.error("Cannot rebuild index: no usable Python interpreter found")
+        _record_index_failure(repo_root, "no usable Python interpreter")
         return False
 
     log.info("Rebuilding Parquet index with %s", interpreter)
@@ -928,6 +969,7 @@ def rebuild_index(repo_root: Path) -> bool:
         # over SMB, and build_index.py reads the same NAS.
         log.error("build_index.py timed out after 1h. The Markdown files are "
                   "written and safe; re-run it by hand.")
+        _record_index_failure(repo_root, "build_index.py timed out after 1h")
         return False
     if completed.returncode != 0:
         log.error(
@@ -935,6 +977,7 @@ def rebuild_index(repo_root: Path) -> bool:
             "re-run it by hand.\n%s",
             completed.returncode, (completed.stderr or completed.stdout or "")[-2000:],
         )
+        _record_index_failure(repo_root, f"build_index.py exited {completed.returncode}")
         return False
     log.info("Index rebuilt: %s", (completed.stdout or "").strip().splitlines()[-1:] or "")
     return True

@@ -786,6 +786,45 @@ on the mount point and make it look like 17,637 articles had vanished.
 but the Parquet index has not been rebuilt. Run `build_index.py`, or use
 `--rebuild-index`.
 
+**The home page says "Index last rebuilt ... failing since ..."** - the
+nightly's index leg failed (timed out, exited non-zero, or found the vault
+missing) and has not succeeded since, so the site was built from the last
+good index and says how old it is. The deploy still runs on such a night: the
+page that goes live is the last good data with the note on it, rather than
+the previous night's page. The leg records each failure in
+`data/archive_index.status.json`; `build_index.py` records each success
+there, which clears the note on the next site build. The run's heartbeat
+carries the same thing as `index_stale` (also on a night that fails before
+the legs, such as the drive not mounted), and the night exits 1. A quiet night
+retries the rebuild on its own, so the note clears the first night the leg
+finishes. To clear it by hand, run `build_index.py` (issue #32).
+
+`build_index.py` is incremental: it keeps a per-file cache beside the index
+(`data/archive_index.cache.pickle`) and re-reads only files whose size or
+modified time changed, plus new ones; gone files drop out. A normal night
+re-reads a handful of files instead of all ~17,000. `--full` ignores the cache
+and re-reads everything. The cache is discarded on its own - a full rebuild,
+logged as `Mode: full (cache fingerprint differs ...)` - whenever the parser's
+code, the vault path, the Python version, or the installed version of
+python-frontmatter, PyYAML, textstat, pyphen or nltk changes, or nltk's
+cmudict corpus (textstat's syllable dictionary, in `~/nltk_data`) does. It is also
+ignored if it is a symlink or belongs to another user, since loading a pickle
+runs code. The output is the same, byte for byte, as a full rebuild. The one
+thing the size-and-mtime key cannot see is a file rewritten to the same size
+with its mtime put back, or a different file of the same size and mtime renamed
+onto the path; nothing in this repo does either, and `--full` covers it if
+anything ever does. A run killed partway (the nightly's one-hour limit) leaves
+a checkpoint the next run resumes from, and the next build removes the kill's
+leftover `.archive_index.*.tmp` files once they are an hour old. Every phase
+line in the log carries the time and the seconds since the run began, and the
+first says how long the imports took. With the vault not mounted it exits 2 and
+writes nothing; with no articles found it exits 1 and writes nothing.
+
+The index and the status file are written with the umask's mode (0644 here),
+as a plain write would, for the site build, the dashboard and anything else
+that reads them. The cache stays 0600: it is a pickle only `build_index.py`
+should load.
+
 **`dedupe_source` says `vault scan` on a nightly run** - the Parquet read failed
 and the run fell back, which costs ~50 minutes instead of a second. It is a
 slowdown, not a correctness problem, but it should not persist. The `WARNING`

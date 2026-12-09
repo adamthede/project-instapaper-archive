@@ -1,16 +1,80 @@
 #!/usr/bin/env python3
-import os
-import sys
-import pandas as pd
-import frontmatter
-from pathlib import Path
-from datetime import datetime
-import textstat
-from dotenv import load_dotenv
+"""Compile the vault's Markdown into data/archive_index.parquet.
+
+    .venv/bin/python scripts/core/build_index.py          # incremental (the default)
+    .venv/bin/python scripts/core/build_index.py --full   # re-read every file
+
+Incremental since 2026-12-08 (issue #32). The nightly leg timed out at its
+one-hour limit on 5, 6, 7 and 8 Dec 2026 re-reading ~18,500 files over SMB to
+pick up a few dozen changes. Each file's PARSED record (what parse_article
+returns, before dedupe, the entity scrub and the taxonomy join) is cached in
+data/archive_index.cache.pickle, keyed by the file's path, size and mtime in
+nanoseconds. A run re-reads only files that are new or whose size or mtime
+moved, reuses the rest, drops files that are gone, and then runs the whole
+post-processing over the full record set exactly as a full build does. The
+output is byte-for-byte the index a full rebuild of the same vault writes;
+tests/test_index_incremental.py holds that.
+
+The cache is thrown away, and the run is a full rebuild, whenever it cannot be
+trusted: --full, no cache, a cache that will not load or is the wrong shape, a
+cache that is a symlink or belongs to another user (unpickling runs code), or
+a fingerprint that differs (cache format, the vault path, parse_article's own
+source, the Python version, the installed versions of python-frontmatter,
+PyYAML, textstat, pyphen and nltk, and the size and mtime of nltk's cmudict
+corpus, which textstat counts syllables from). A single malformed entry costs
+one re-read.
+It is checkpointed as the walk goes, so a run killed at the leg's timeout still
+leaves the next run less to do instead of starting from zero every night; a
+kill also leaves its temp files behind, and the next build sweeps any of this
+index's own that are over an hour old.
+
+What the key cannot see: a file rewritten to the same size with its mtime put
+back, or a different file of the same size and mtime renamed onto the path.
+No writer in this repo does either; --full re-reads everything if one ever
+does. (st_ctime would catch both, but it was left out because its stability
+over the NAS's SMB mount is unverified, and an unstable ctime would make every
+night a full walk again.)
+
+Every phase line is stamped with the wall clock and the seconds since the run
+started, and the first line says how long the imports took, so a slow night
+can be split by phase from the log alone.
+
+Exit codes: 0 index written, 1 nothing to index (written nowhere), 2 vault not
+mounted (refused, nothing touched).
+"""
+import time
+
+# Before the heavy imports: under launchd's background policy on a busy
+# machine, importing pandas and friends alone took about ten minutes (run D,
+# issue #32), so the log reports it.
+_IMPORTS_STARTED = time.monotonic()
+
+import argparse  # noqa: E402
+import hashlib  # noqa: E402
+import importlib.metadata  # noqa: E402
+import inspect  # noqa: E402
+import json  # noqa: E402
+import os  # noqa: E402
+import pickle  # noqa: E402
+import sys  # noqa: E402
+import tempfile  # noqa: E402
+import pandas as pd  # noqa: E402
+import frontmatter  # noqa: E402
+from pathlib import Path  # noqa: E402
+from datetime import datetime  # noqa: E402
+import textstat  # noqa: E402
+import yaml  # noqa: E402
+from dotenv import load_dotenv  # noqa: E402
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import entity_hygiene  # noqa: E402
 import taxonomy  # noqa: E402
+
+# The status file is shared with the nightly leg and the site generator, so it
+# lives on the light side of the one-way dependency: matter/ is standard
+# library only and import-safe anywhere; this module is the heavy side.
+sys.path.insert(1, str(Path(__file__).resolve().parents[1]))
+from matter import index_status  # noqa: E402
 
 # Load environment variables from .env if present
 load_dotenv()
@@ -185,6 +249,202 @@ def parse_article(file_path):
         print(f"Error parsing {file_path.name}: {e}")
         return None
 
+
+# ---------------------------------------------------------------------------
+# the per-file cache (issue #32)
+# ---------------------------------------------------------------------------
+
+# Bump when the cache's own layout changes. Changes to what a record CONTAINS
+# need no bump: parse_article's source is part of the fingerprint below.
+CACHE_FORMAT = 1
+# How often the walk saves its progress, so a killed run is not wasted. A save
+# pickles the whole cache (~18,500 records), well under a second on local disk.
+CHECKPOINT_SECONDS = 60
+
+# Captured at import, from the function as written, so that wrapping
+# parse_article (a test spy, a profiler) does not look like a parser change.
+_PARSER_SOURCE_SHA = hashlib.sha256(inspect.getsource(parse_article).encode()).hexdigest()
+
+
+def cache_path_for(index_path):
+    index_path = Path(index_path)
+    return index_path.with_name(index_path.stem + ".cache.pickle")
+
+
+def status_path_for(index_path):
+    return index_status.status_path(index_path)
+
+
+# The installed distributions whose code shapes a cached record: frontmatter
+# and PyYAML produce every field, textstat computes grade_level, and textstat
+# counts syllables through pyphen and depends on nltk.
+FINGERPRINT_DISTRIBUTIONS = ("python-frontmatter", "PyYAML", "textstat", "pyphen", "nltk")
+
+
+def _distribution_version(name):
+    """The installed version, from the package metadata rather than a module
+    attribute: python-frontmatter has no __version__, so the first version of
+    this fingerprint read "?" for every release of it (review of PR #33)."""
+    try:
+        return importlib.metadata.version(name)
+    except importlib.metadata.PackageNotFoundError:
+        return "not installed"
+    except Exception as exc:  # noqa: BLE001 - a fingerprint field must not cost the index
+        return f"unreadable ({type(exc).__name__})"
+
+
+def _cmudict_stamp():
+    """Size and mtime of nltk's cmudict corpus, or why there is none.
+
+    textstat counts syllables from it (and so grade_level), downloading it into
+    ~/nltk_data on first use; nltk's version number does not cover that data.
+    This only looks: a lookup miss here must not trigger the download.
+    """
+    try:
+        import nltk
+        found = nltk.data.find("corpora/cmudict")
+    except LookupError:
+        return "not present"
+    except Exception as exc:  # noqa: BLE001 - a fingerprint field must not cost the index
+        return f"unreadable ({type(exc).__name__})"
+    location = (getattr(found, "path", None)
+                or getattr(getattr(found, "zipfile", None), "filename", None))
+    if not location:
+        return "unreadable (no path)"
+    target = Path(location)
+    if target.is_dir():
+        target = target / "cmudict"
+    try:
+        st = target.stat()
+    except OSError as exc:
+        return f"unreadable ({type(exc).__name__})"
+    return f"{st.st_size}:{st.st_mtime_ns}"
+
+
+def cache_fingerprint():
+    """Everything that decides what parse_article returns for a given file.
+
+    A record depends on the file's bytes (the cache key covers those), its
+    absolute path (file_path, and the title fallback), the parser's code and
+    the libraries it calls. If any of these differ, the cached records are not
+    what a full rebuild would produce, and the cache is discarded.
+    """
+    return {
+        "format": CACHE_FORMAT,
+        "vault": str(VAULT_PATH),
+        "parser": _PARSER_SOURCE_SHA,
+        "python": f"{sys.version_info.major}.{sys.version_info.minor}",
+        "libraries": {name: _distribution_version(name)
+                      for name in FINGERPRINT_DISTRIBUTIONS},
+        "cmudict": _cmudict_stamp(),
+    }
+
+
+def load_cache(path, fingerprint):
+    """(entries, None) for a usable cache, or ({}, why-not) for anything else.
+
+    `entries` maps a file's absolute path to (size, mtime_ns, record). Pickle
+    because a record holds whatever YAML produced - dates, lists, ints, None -
+    and the equality claim needs them back exactly; JSON would turn a date into
+    a string and break it. The file is written by this script into the
+    gitignored data/ directory and read only by it.
+    """
+    path = Path(path)
+    # Unpickling runs code, so the only cache trusted is the regular file this
+    # script wrote beside the index, owned by whoever is running it now.
+    if path.is_symlink():
+        return {}, "cache not trusted (a symlink)"
+    if not path.exists():
+        return {}, "no cache"
+    try:
+        owner = path.stat().st_uid
+    except OSError as exc:
+        return {}, f"cache unreadable ({type(exc).__name__})"
+    if owner != os.getuid():
+        return {}, f"cache not trusted (owned by uid {owner})"
+    try:
+        with open(path, "rb") as fh:
+            blob = pickle.load(fh)
+    except Exception as exc:  # noqa: BLE001 - a bad cache costs time, never the index
+        return {}, f"cache unreadable ({type(exc).__name__})"
+    if not isinstance(blob, dict) or not isinstance(blob.get("entries"), dict):
+        return {}, "cache malformed"
+    if blob.get("fingerprint") != fingerprint:
+        theirs = blob.get("fingerprint") if isinstance(blob.get("fingerprint"), dict) else {}
+        moved = sorted(k for k in set(fingerprint) | set(theirs)
+                       if fingerprint.get(k) != theirs.get(k))
+        return {}, f"cache fingerprint differs ({', '.join(moved) or 'shape'})"
+    return blob["entries"], None
+
+
+def _umask():
+    current = os.umask(0)
+    os.umask(current)
+    return current
+
+
+def sweep_orphaned_temp_files(index_path, older_than=3600):
+    """Remove this index's own temp files left by a killed run.
+
+    The atomic writes below (and the status file's) go through
+    `.archive_index.<name>.<random>.tmp` beside the index; SIGKILL, which is
+    what the nightly's one-hour limit sends, skips their cleanup. Only that
+    pattern, only in the index's own directory, only regular files, and only
+    ones untouched for an hour: a fresher one may belong to a build running
+    now. Returns how many went.
+    """
+    index_path = Path(index_path)
+    removed = 0
+    now = time.time()
+    for temp in index_path.parent.glob(f".{index_path.stem}.*.tmp"):
+        try:
+            if temp.is_symlink() or not temp.is_file():
+                continue
+            if now - temp.stat().st_mtime > older_than:
+                temp.unlink()
+                removed += 1
+        except OSError:
+            continue
+    return removed
+
+
+def save_cache(path, fingerprint, entries):
+    """Atomically: a kill mid-save leaves the previous cache, never half of one.
+    Mode 0600 (mkstemp's): it is a pickle, and only this script should load it."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handle, temp = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.",
+                                    suffix=".tmp")
+    try:
+        with os.fdopen(handle, "wb") as fh:
+            pickle.dump({"fingerprint": fingerprint, "entries": entries}, fh,
+                        protocol=pickle.HIGHEST_PROTOCOL)
+        os.replace(temp, path)
+    except BaseException:
+        Path(temp).unlink(missing_ok=True)
+        raise
+
+
+def _write_index(df, index_path):
+    """Atomically, for the same reason as the cache: the site and the nightly's
+    dedupe both read whatever is at this path, so a torn write (the leg's kill,
+    a full disk) must leave the last good index rather than half a file."""
+    index_path = Path(index_path)
+    handle, temp = tempfile.mkstemp(dir=str(index_path.parent),
+                                    prefix=f".{index_path.name}.", suffix=".tmp")
+    os.close(handle)
+    try:
+        # mkstemp makes 0600; the index keeps the mode a plain write gave it
+        # (the umask's, 0644 here) for the site, the dashboard and anything
+        # else that reads it.
+        os.chmod(temp, 0o666 & ~_umask())
+        df.to_parquet(temp)
+        os.replace(temp, index_path)
+    except BaseException:
+        Path(temp).unlink(missing_ok=True)
+        raise
+
+
 def _norm_title_key(t):
     import re as _re
     return _re.sub(r"[^a-z0-9]+", " ", str(t or "").lower()).strip()
@@ -246,17 +506,55 @@ def dedupe_articles(df):
                 break
     df = df.drop(index=drop)
 
-    print(f"Deduped: {same_id_dropped} same-instapaper-id rows, "
-          f"{len(drop)} matter-superseded rows ({before} -> {len(df)}).")
+    _say(f"Deduped: {same_id_dropped} same-instapaper-id rows, "
+         f"{len(drop)} matter-superseded rows ({before} -> {len(df)}).")
     return df.reset_index(drop=True)
 
 
-def build_index():
-    print(f"Scanning vault at: {VAULT_PATH}")
+_RUN_STARTED = None
 
+
+def _say(message):
+    """Print a phase line stamped with the wall clock and the seconds since
+    the run started, so a slow night can be split by phase from the log."""
+    origin = _RUN_STARTED if _RUN_STARTED is not None else _IMPORTS_STARTED
+    print(f"[{datetime.now():%H:%M:%S} +{time.monotonic() - origin:.1f}s] {message}",
+          flush=True)
+
+
+def _usable_entry(hit):
+    """A cache entry of the shape this code writes: (size, mtime_ns, record).
+    Anything else is a miss, costing one re-read rather than the run."""
+    return isinstance(hit, tuple) and len(hit) == 3 and isinstance(hit[2], dict)
+
+
+def build_index(full=False):
+    """Build the index. Returns an exit code (see the module docstring)."""
+    global _RUN_STARTED
+    started = _RUN_STARTED = time.monotonic()
+    _say(f"Scanning vault at: {VAULT_PATH} "
+         f"(imports took {started - _IMPORTS_STARTED:.1f}s)")
+
+    # Rebuilding against a vault that is not there would compile an empty
+    # index over the real one. Refused before anything is read or written -
+    # and with a non-zero exit, where it used to print and return 0.
     if not VAULT_PATH.exists():
         print(f"Error: Vault path not found: {VAULT_PATH}")
-        return
+        return 2
+
+    swept = sweep_orphaned_temp_files(INDEX_PATH)
+    if swept:
+        _say(f"Removed {swept} orphaned temp file(s) left by a killed run.")
+
+    cache_path = cache_path_for(INDEX_PATH)
+    fingerprint = cache_fingerprint()
+    if full:
+        cached, why_full = {}, "--full"
+    else:
+        cached, why_full = load_cache(cache_path, fingerprint)
+    mode = "full" if why_full else "incremental"
+    _say(f"Mode: {mode}" + (f" ({why_full})" if why_full else
+                            f" ({len(cached)} cached records)"))
 
     records = []
     # Scan for markdown files, excluding macOS resource fork files (._*) and
@@ -273,21 +571,70 @@ def build_index():
         if not f.name.startswith("._")
         and not any(part in NON_ARTICLE_DIRS for part in f.relative_to(VAULT_PATH).parts[:-1])
     ]
-    print(f"Found {len(files)} Markdown files.")
+    _say(f"Found {len(files)} Markdown files.")
 
+    # Records are assembled in walk order whichever path each one takes, so the
+    # frame - and everything dedupe decides from row order - is the one a full
+    # build would make. `kept` is the cache this run will leave behind: only
+    # files seen in this walk, so a deleted file drops out of both.
+    kept = {}
+    reparsed = reused = 0
+    dirty = False
+    last_save = time.monotonic()
     for i, file_path in enumerate(files):
         if i % 100 == 0:
-            print(f"Processed {i}/{len(files)}...")
+            _say(f"Processed {i}/{len(files)}...")
 
-        data = parse_article(file_path)
+        key = str(file_path)
+        # stat BEFORE reading: a file that changes between the two is cached
+        # under its older stat, so the next run sees the move and re-reads it.
+        # The other order would cache old content under the new stat for good.
+        try:
+            st = file_path.stat()
+            stamp = (st.st_size, st.st_mtime_ns)
+        except OSError:
+            stamp = None
+        hit = cached.get(key)
+        if stamp is not None and _usable_entry(hit) and (hit[0], hit[1]) == stamp:
+            data = hit[2]
+            reused += 1
+            kept[key] = hit
+        else:
+            data = parse_article(file_path)
+            reparsed += 1
+            # A failed parse is never cached. parse_article swallows every
+            # exception, a transient SMB read error included, so caching its
+            # None would hide a good article until the file next changed.
+            if data is not None and stamp is not None:
+                kept[key] = (stamp[0], stamp[1], data)
+                dirty = True
         if data:
             records.append(data)
 
-    print(f"Successfully parsed {len(records)} articles.")
+        if dirty and time.monotonic() - last_save >= CHECKPOINT_SECONDS:
+            # Checkpoint: what this run has parsed so far, plus every older
+            # entry not yet revisited. Each entry carries its own stat, so a
+            # partial cache is as trustworthy as a whole one.
+            save_cache(cache_path, fingerprint, {**cached, **kept})
+            dirty, last_save = False, time.monotonic()
+
+    _say(f"Successfully parsed {len(records)} articles.")
+    removed = sum(1 for key in cached if key not in kept)
+    _say(f"Re-read {reparsed} of {len(files)} files, reused {reused}, "
+         f"{removed} cached files gone.")
 
     if not records:
+        # An empty mount point (the share dropped, the directory left behind)
+        # lands here. Writing nothing - not the index, not the cache - keeps
+        # the last good index and the cache that will rebuild it quickly.
         print("No records found. Exiting.")
-        return
+        return 1
+
+    # Saved before any post-processing touches the records: the scrub and the
+    # taxonomy join work on the frame, and nothing they do may leak back into
+    # what the next run reuses.
+    save_cache(cache_path, fingerprint, kept)
+    _say(f"Cache saved ({len(kept)} records).")
 
     df = pd.DataFrame(records)
 
@@ -324,12 +671,39 @@ def build_index():
         print(f"WARNING: no taxonomy at {TAXONOMY_PATH}; "
               "canonical_* columns not written")
 
+    _say("Post-processing done (dedupe, entity scrub, taxonomy).")
+
     # Save
     DATA_DIR.mkdir(exist_ok=True)
-    df.to_parquet(INDEX_PATH)
-    print(f"Index saved to {INDEX_PATH}")
+    _write_index(df, INDEX_PATH)
+    seconds = round(time.monotonic() - started, 1)
+    index_status.record_success(
+        INDEX_PATH, mode=mode, reason=why_full, files=len(files), reparsed=reparsed,
+        reused=reused, removed=removed, rows=len(df), seconds=seconds)
+    # The last line is the one the nightly logs, so it carries the run's shape.
+    _say(f"Index saved to {INDEX_PATH} ({mode}: re-read {reparsed} of "
+         f"{len(files)} files, {len(df)} rows, {seconds}s)")
+    return 0
+
+
+def main(argv=None):
+    global INDEX_PATH, DATA_DIR
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser.add_argument("--full", action="store_true",
+                        help="Ignore the cache and re-read every file.")
+    parser.add_argument("--index", type=Path, default=None,
+                        help="Write the index (and its cache and status file, beside "
+                             f"it) here instead of {INDEX_PATH}. For comparing builds "
+                             "without touching the live index. Local paths only: the "
+                             "cache beside it is a pickle, and loading one runs code.")
+    args = parser.parse_args(argv)
+    if args.index is not None:
+        INDEX_PATH = args.index.expanduser().resolve()
+        DATA_DIR = INDEX_PATH.parent
+    return build_index(full=args.full)
+
 
 if __name__ == "__main__":
-    build_index()
+    sys.exit(main())
 
 

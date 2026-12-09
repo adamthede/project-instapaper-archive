@@ -71,7 +71,8 @@ python scripts/core/enrich_archive.py
 ### 6. Build Index & Launch Dashboard
 
 ```bash
-# Build searchable index
+# Build searchable index (incremental: re-reads only new or changed files;
+# --full re-reads everything)
 python scripts/core/build_index.py
 
 # Launch analytics dashboard

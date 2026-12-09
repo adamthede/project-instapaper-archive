@@ -29,7 +29,7 @@ from collections import Counter
 import pandas as pd
 
 import corpus as C
-from htmlkit import e, n, page, weeks_index_href
+from htmlkit import e, n, page, stale_as_of, stale_note, weeks_index_href
 
 # Three eras of READING, not three sources: the flood, the fade, the return.
 # The source split (legacy / Instapaper / Matter) is its own column.
@@ -504,7 +504,7 @@ BODY = """  <header class="masthead">
     <h1>{{TITLE}}</h1>
     <p class="dateline num">{{SPAN}} &nbsp;&middot;&nbsp; {{ARTICLES}} articles held in
     one index &nbsp;&middot;&nbsp; as of {{TODAY}}</p>
-  </header>
+{{STALE}}  </header>
 
   <div class="fgrid">{{COLUMNS}}</div>
 
@@ -531,7 +531,7 @@ FOOTER_NOTE = ('<span class="label">The weekly syntheses are at '
 
 def render_cover(corpus_data, weeks, deep_dives, site_title="The Week in Reading",
                  domain="reading.adamthede.com", today=None,
-                 canonical=None, footer_note=None):
+                 canonical=None, footer_note=None, stale=None):
     """The cover, as a complete document.
 
     `deep_dives` is {"years": int, "facets": int, "total": int} - what the build
@@ -542,6 +542,12 @@ def render_cover(corpus_data, weeks, deep_dives, site_title="The Week in Reading
     page needs (site/public_shape.py). Left alone they are the private site's
     own values, so the nightly build is unchanged; the public record is served
     at data.adamthede.com/reading/ and has no weeks index to send anyone to.
+
+    `stale` (a matter.index_status.Staleness, issue #32) is passed when the
+    nightly's last index rebuild failed: the masthead then carries the "index
+    last rebuilt on" note and the dateline's "as of" becomes the index's own
+    date rather than the day the page happened to be generated. None - the
+    default, and every good night - renders exactly what it always did.
     Everything else about the two renderings is identical by construction
     rather than by a second template, which is what makes the fidelity claim in
     that module's provenance note checkable.
@@ -561,13 +567,17 @@ def render_cover(corpus_data, weeks, deep_dives, site_title="The Week in Reading
                  if x["label"] != "Legacy files" and x["share"] >= 0.1)
 
     body = BODY.replace("{{COLUMNS}}", columns(axis, S, f, deep_dives))
+    # Markup, already escaped where it carries text, so it is spliced in like
+    # the columns rather than run through the token loop below.
+    body = body.replace("{{STALE}}", stale_note(stale))
     body = body.replace("{{FOOTER_NOTE}}",
                         FOOTER_NOTE if footer_note is None else footer_note)
     tokens = {
         "TITLE": e(COVER_TITLE), "DOMAIN": e(domain),
         "ARTICLES": n(f["articles"]),
         "SPAN": f"{axis.quarters[0].year} to {axis.quarters[-1].year}",
-        "TODAY": today.strftime("%-d %B %Y"),
+        # The day the numbers are as of: today, unless the index is behind.
+        "TODAY": stale_as_of(stale) or today.strftime("%-d %B %Y"),
         "GENERATED": today.isoformat(),
         "LEGACY": n(legacy), "MODERN": n(modern), "PROXY": n(f["proxy"]),
         "SEAM": str(SEAM_YEAR), "AXIS": axis.span,

@@ -397,6 +397,19 @@ def test_a_run_that_skipped_the_check_says_so_rather_than_nothing():
     assert _sync_result().as_dict()["freshness"] == "not checked"
 
 
+def _status_reads(cli, monkeypatch, tmp_path):
+    """Point the exporter's index into tmp_path, and record every index path
+    it reads a status file for. Since issue #32 every heartbeat carries
+    index_stale, read beside the index; a test must never read the real one
+    (it exists in the main checkout)."""
+    monkeypatch.setattr(cli, "INDEX_PATH", tmp_path / "data" / "archive_index.parquet")
+    seen = []
+    real = cli.sync_module.index_status.staleness
+    monkeypatch.setattr(cli.sync_module.index_status, "staleness",
+                        lambda path: (seen.append(Path(path)), real(path))[1])
+    return seen
+
+
 def test_the_failure_heartbeat_carries_the_status_of_ITS_OWN_run(tmp_path, monkeypatch):
     """A module-level global made an early-failure heartbeat stamp the PREVIOUS
     run's status — a heartbeat asserting something false about the run it
@@ -405,6 +418,7 @@ def test_the_failure_heartbeat_carries_the_status_of_ITS_OWN_run(tmp_path, monke
     import export_matter_to_archive as cli
 
     hb = tmp_path / "hb.json"
+    reads = _status_reads(cli, monkeypatch, tmp_path)
     args = cli.build_parser().parse_args(["--heartbeat", str(hb)])
     cli._record_failure(args, "boom", "stale: 2 modified file(s) on main")
     assert json.loads(hb.read_text())["freshness"] == "stale: 2 modified file(s) on main"
@@ -412,6 +426,7 @@ def test_the_failure_heartbeat_carries_the_status_of_ITS_OWN_run(tmp_path, monke
     cli._record_failure(args, "boom again")      # a later run that did not check
     assert json.loads(hb.read_text())["freshness"] == "not checked", (
         "this run reported a previous run's freshness")
+    assert reads and all(tmp_path in p.parents for p in reads), reads
 
 
 # --- the gates, exercised rather than parsed -----------------------------
@@ -449,6 +464,7 @@ def test_the_normal_heartbeat_carries_the_status_too(tmp_path, monkeypatch):
     from matter.sync import SyncResult
 
     hb = tmp_path / "hb.json"
+    reads = _status_reads(cli, monkeypatch, tmp_path)
     monkeypatch.setattr(cli.freshness, "ensure_fresh",
                         lambda *a, **k: "stale: 4 modified file(s) on main")
     monkeypatch.setattr(cli, "resolve_vault_path", lambda *_a, **_k: tmp_path)
@@ -460,6 +476,7 @@ def test_the_normal_heartbeat_carries_the_status_too(tmp_path, monkeypatch):
     cli.main(["--heartbeat", str(hb)])
     assert json.loads(hb.read_text())["freshness"] == "stale: 4 modified file(s) on main", (
         "the ordinary nightly heartbeat lost the freshness status")
+    assert reads and all(tmp_path in p.parents for p in reads), reads
 
 
 # --- fail-open across the states a real checkout actually reaches ---------

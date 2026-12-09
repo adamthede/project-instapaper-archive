@@ -32,6 +32,8 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
+# The index build_index.py writes; its status file sits beside it.
+INDEX_PATH = REPO_ROOT / "data" / "archive_index.parquet"
 
 from matter import sync as sync_module  # noqa: E402
 import freshness  # noqa: E402
@@ -186,7 +188,13 @@ def run_post_sync_legs(args, result) -> dict:
         # that distinction here would be a lie.
         legs["enrich"] = "wrote" if enriched_any else "no-writes"
 
-    if args.rebuild_index and not args.dry_run and (result.new or result.updated or enriched_any):
+    # Gated on real changes, plus one more reason: a rebuild that failed and
+    # has not succeeded since is owed, whether or not tonight wrote anything.
+    # Otherwise a quiet night after a failure leaves the index (and the stale
+    # note on the site) in place until the next new article.
+    if args.rebuild_index and not args.dry_run and (
+            result.new or result.updated or enriched_any
+            or sync_module.index_rebuild_owed(INDEX_PATH)):
         legs["rebuild_index"] = "ok" if sync_module.rebuild_index(REPO_ROOT) else "fail"
 
     site_ok = True
@@ -221,7 +229,22 @@ def _record_failure(args, message: str, freshness_status="not checked") -> None:
     result = SyncResult(started_at=moment, finished_at=moment,
                         outcome="fail", error_message=message,
                         freshness=freshness_status)
+    # The night never reached the index leg, but the site it left up may be
+    # built on a stale index; null would claim it is current (review of #33).
+    result.index_stale = _index_stale()
     write_heartbeat(Path(args.heartbeat).expanduser(), result)
+
+
+def _index_stale():
+    """The heartbeat's `index_stale`: the last good rebuild and the outage
+    since, or None when the index is current. Never raises - reading a status
+    file must not be what costs the night its heartbeat."""
+    try:
+        stale = sync_module.index_status.staleness(INDEX_PATH)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("could not read the index status (%s)", exc)
+        return None
+    return stale.as_dict() if stale else None
 
 
 def main(argv=None) -> int:
@@ -320,11 +343,15 @@ def main(argv=None) -> int:
         result.outcome = "fail"
         result.error_message = f"{type(exc).__name__}: {exc}"[:500]
         result.finished_at = utcnow()
+        result.index_stale = _index_stale()
         if config.heartbeat_path and not args.dry_run:
             write_heartbeat(config.heartbeat_path, result)
         raise
 
     result.legs = legs
+    # What the site is serving, in the channel the cockpit reads: the last
+    # good rebuild and the outage since, or None when the index is current.
+    result.index_stale = _index_stale()
     leg_failed = any(v.startswith("fail") for v in legs.values())
     if leg_failed:
         result.outcome = "fail"

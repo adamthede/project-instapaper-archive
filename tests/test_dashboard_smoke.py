@@ -28,6 +28,29 @@ ENTITY_HYGIENE = REPO_ROOT / "scripts" / "core" / "entity_hygiene.py"
 # fails at import rather than at the taxonomy step.
 TAXONOMY_MOD = REPO_ROOT / "scripts" / "core" / "taxonomy.py"
 DASHBOARD_APP = REPO_ROOT / "dashboard" / "app.py"
+# build_index records each build in the index's status file (issue #32), via
+# the stdlib-only matter package that the nightly and the site also read.
+MATTER_PKG = REPO_ROOT / "scripts" / "matter"
+
+
+def _repo_skeleton(repo):
+    """The files build_index.py and the dashboard import, in a temp repo.
+
+    One helper for both tests that build one: each new import build_index
+    gains has to be copied here, and two hand-kept copy lists drift.
+    """
+    (repo / "scripts" / "core").mkdir(parents=True)
+    (repo / "scripts" / "matter").mkdir(parents=True)
+    (repo / "dashboard").mkdir(parents=True)
+    (repo / "data").mkdir(parents=True)
+    shutil.copy(BUILD_INDEX, repo / "scripts" / "core" / "build_index.py")
+    # build_index imports its sibling for the entity-hygiene pass; the temp
+    # repo is a real repo skeleton, so it needs the sibling too.
+    shutil.copy(ENTITY_HYGIENE, repo / "scripts" / "core" / "entity_hygiene.py")
+    shutil.copy(TAXONOMY_MOD, repo / "scripts" / "core" / "taxonomy.py")
+    for name in ("__init__.py", "index_status.py"):
+        shutil.copy(MATTER_PKG / name, repo / "scripts" / "matter" / name)
+    shutil.copy(DASHBOARD_APP, repo / "dashboard" / "app.py")
 
 
 @pytest.fixture
@@ -90,15 +113,7 @@ def merged_vault(tmp_path):
 def merged_index(merged_vault, tmp_path, monkeypatch):
     """Run the real build_index.py over the merged vault, into a temp repo copy."""
     repo = tmp_path / "repo"
-    (repo / "scripts" / "core").mkdir(parents=True)
-    (repo / "dashboard").mkdir(parents=True)
-    (repo / "data").mkdir(parents=True)
-    shutil.copy(BUILD_INDEX, repo / "scripts" / "core" / "build_index.py")
-    # build_index imports its sibling for the entity-hygiene pass; the temp
-    # repo is a real repo skeleton, so it needs the sibling too.
-    shutil.copy(ENTITY_HYGIENE, repo / "scripts" / "core" / "entity_hygiene.py")
-    shutil.copy(TAXONOMY_MOD, repo / "scripts" / "core" / "taxonomy.py")
-    shutil.copy(DASHBOARD_APP, repo / "dashboard" / "app.py")
+    _repo_skeleton(repo)
 
     completed = subprocess.run(
         [sys.executable, str(repo / "scripts" / "core" / "build_index.py")],
@@ -399,15 +414,7 @@ def test_an_unread_matter_row_appears_in_no_dashboard_surface(merged_vault, tmp_
     )
 
     repo = tmp_path / "repo2"
-    (repo / "scripts" / "core").mkdir(parents=True)
-    (repo / "dashboard").mkdir(parents=True)
-    (repo / "data").mkdir(parents=True)
-    shutil.copy(BUILD_INDEX, repo / "scripts" / "core" / "build_index.py")
-    # build_index imports its sibling for the entity-hygiene pass; the temp
-    # repo is a real repo skeleton, so it needs the sibling too.
-    shutil.copy(ENTITY_HYGIENE, repo / "scripts" / "core" / "entity_hygiene.py")
-    shutil.copy(TAXONOMY_MOD, repo / "scripts" / "core" / "taxonomy.py")
-    shutil.copy(DASHBOARD_APP, repo / "dashboard" / "app.py")
+    _repo_skeleton(repo)
     completed = subprocess.run(
         [sys.executable, str(repo / "scripts" / "core" / "build_index.py")],
         env={"INSTAPAPER_VAULT_PATH": str(merged_vault), "PATH": "/usr/bin:/bin", "HOME": str(tmp_path)},
