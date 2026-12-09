@@ -75,6 +75,12 @@ def _write(index_path, data: dict) -> None:
     handle, temp = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.",
                                     suffix=".tmp")
     try:
+        # mkstemp makes 0600; the status file keeps the mode a plain write
+        # would give it (the umask's), like the index it describes, for the
+        # site build and anything else that reads it.
+        umask = os.umask(0)
+        os.umask(umask)
+        os.chmod(temp, 0o666 & ~umask)
         with os.fdopen(handle, "w", encoding="utf-8") as fh:
             json.dump(data, fh, indent=2, sort_keys=True)
             fh.write("\n")

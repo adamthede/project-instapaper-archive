@@ -428,3 +428,243 @@ def test_a_successful_build_records_when_and_how_it_ran(vault):
     assert second["mode"] == "incremental"
     assert second["reparsed"] == 1 and second["reused"] == 6  # all but broken.md
     assert second["at"] >= first["at"]
+
+
+# ---------------------------------------------------------------------------
+# review of PR #33: what the first pass left unpinned
+# ---------------------------------------------------------------------------
+
+# The libraries whose output a cached record holds: frontmatter and PyYAML
+# shape every field, textstat computes grade_level, and textstat counts
+# syllables through pyphen and ships nltk as a dependency.
+LIBRARIES = ("python-frontmatter", "PyYAML", "textstat", "pyphen", "nltk")
+
+
+def test_the_fingerprint_carries_each_librarys_installed_version(vault):
+    """Catches a library entry that never changes. python-frontmatter has no
+    __version__, so the first version's `getattr(..., "?")` fingerprinted
+    every frontmatter release as "?", and pyphen and nltk were not in it at
+    all: an upgrade would have kept stale records with no full rebuild."""
+    import importlib.metadata as md
+    fingerprint = build_index.cache_fingerprint()
+    for dist in LIBRARIES:
+        assert fingerprint["libraries"][dist] == md.version(dist), dist
+
+
+@pytest.mark.parametrize("dist", LIBRARIES)
+def test_a_library_upgrade_discards_the_cache(vault, parses, monkeypatch, dist):
+    """Catches any one library being left out of the fingerprint, or read
+    from somewhere an upgrade does not change. The upgrade is simulated where
+    the build reads it: the installed distribution's version."""
+    import importlib.metadata as md
+    build_index.build_index()
+    real = md.version
+    monkeypatch.setattr(md, "version",
+                        lambda name: "999.0" if name == dist else real(name))
+    parses.clear()
+    build_index.build_index()
+    assert len(parses) == 7, f"{dist} upgrade reused {7 - len(parses)} cached records"
+
+
+def test_a_library_that_is_not_installed_does_not_break_the_build(vault, monkeypatch):
+    """Catches the version lookup raising for a missing distribution (nltk,
+    say, dropped by a future textstat): that would take the index down for a
+    fingerprint field."""
+    import importlib.metadata as md
+    real = md.version
+
+    def missing_nltk(name):
+        if name == "nltk":
+            raise md.PackageNotFoundError(name)
+        return real(name)
+
+    monkeypatch.setattr(md, "version", missing_nltk)
+    assert build_index.cache_fingerprint()["libraries"]["nltk"] == "not installed"
+    assert build_index.build_index() == 0
+
+
+def test_a_wrongly_shaped_cache_entry_is_a_miss_not_a_crash(vault, parses, tmp_path,
+                                                            monkeypatch):
+    """Catches an entry indexed without checking its shape: one entry stored
+    as (size, mtime) with no record raised IndexError on every run until
+    someone deleted the cache. A bad entry must cost one re-read."""
+    build_index.build_index()
+    with open(_cache(), "rb") as fh:
+        blob = pickle.load(fh)
+    key = next(k for k in blob["entries"] if k.endswith("One.md"))
+    size, mtime, _record = blob["entries"][key]
+    blob["entries"][key] = (size, mtime)
+    with open(_cache(), "wb") as fh:
+        pickle.dump(blob, fh)
+    parses.clear()
+    assert build_index.build_index() == 0
+    assert sorted(parses) == ["2024-03-01 - One.md", "broken.md"]
+    incremental = _index().read_bytes()
+    assert incremental == _full_rebuild_bytes(tmp_path, monkeypatch)[0]
+
+
+@pytest.mark.parametrize("blob", [["not", "a", "dict"], {"fingerprint": {}}, "text"])
+def test_a_cache_that_is_not_the_expected_shape_forces_a_full_rebuild(vault, parses, blob):
+    """Catches the shape check on the whole cache being dropped: a list, a
+    dict without entries, or a string unpickles fine and must still cost a
+    full rebuild, never the index."""
+    build_index.build_index()
+    with open(_cache(), "wb") as fh:
+        pickle.dump(blob, fh)
+    parses.clear()
+    assert build_index.build_index() == 0
+    assert len(parses) == 7
+
+
+def test_a_warm_run_killed_partway_keeps_the_entries_it_had_not_reached(vault, monkeypatch):
+    """Catches a checkpoint that saves only what this run has visited. A warm
+    run killed at the hour would then drop every cached entry past the kill
+    point, and the next night would be a near-full walk. The first checkpoint
+    test kills a cold run, where the two are the same."""
+    build_index.build_index()
+    before, _ = build_index.load_cache(_cache(), build_index.cache_fingerprint())
+    walk = [str(f) for f in build_index.VAULT_PATH.rglob("*.md")
+            if not f.name.startswith("._") and "synthesis" not in f.parts]
+    cacheable = [p for p in walk if p in before]
+    first, second = cacheable[0], cacheable[1]
+    for path in (first, second):
+        _bump_mtime(Path(path))
+
+    monkeypatch.setattr(build_index, "CHECKPOINT_SECONDS", 0)
+    real = build_index.parse_article
+
+    def dies_on_the_second_change(file_path):
+        if str(file_path) == second:
+            raise KeyboardInterrupt("simulated kill")
+        return real(file_path)
+
+    monkeypatch.setattr(build_index, "parse_article", dies_on_the_second_change)
+    with pytest.raises(KeyboardInterrupt):
+        build_index.build_index()
+
+    after, reason = build_index.load_cache(_cache(), build_index.cache_fingerprint())
+    assert reason is None
+    assert sorted(after) == sorted(before), "entries past the kill point were dropped"
+    untouched = [p for p in cacheable if p not in (first, second)]
+    assert all(after[p] == before[p] for p in untouched)
+
+
+def test_a_file_that_changes_right_after_it_is_read_is_read_again_next_time(vault, tmp_path,
+                                                                            monkeypatch):
+    """Catches the stat being taken after the read. A writer that changes a
+    file between the two would leave old content cached under the new stat,
+    reused forever. Stat first, and the next run sees the move."""
+    target = build_index.VAULT_PATH / "Archived" / "2024-03-02 - Two.md"
+    real = build_index.parse_article
+
+    def a_writer_lands_after_the_read(file_path):
+        record = real(file_path)
+        if Path(file_path) == target and not getattr(a_writer_lands_after_the_read, "done", False):
+            a_writer_lands_after_the_read.done = True
+            _write(target, "Two, revised", "https://example.com/2", day=2, words=1234)
+            _bump_mtime(target)
+        return record
+
+    monkeypatch.setattr(build_index, "parse_article", a_writer_lands_after_the_read)
+    build_index.build_index()
+    monkeypatch.setattr(build_index, "parse_article", real)
+    build_index.build_index()
+    df = pd.read_parquet(_index())
+    assert "Two, revised" in set(df["title"]), "the change landed after the read and was lost"
+    assert _index().read_bytes() == _full_rebuild_bytes(tmp_path, monkeypatch)[0]
+
+
+def test_a_failed_cache_write_leaves_the_previous_cache_whole(vault, monkeypatch):
+    """Catches the cache being written in place. A save that dies halfway (the
+    hour's SIGKILL, a full disk) must leave the last good cache, or the next
+    night pays a full walk."""
+    build_index.build_index()
+    before = _cache().read_bytes()
+    entries, _ = build_index.load_cache(_cache(), build_index.cache_fingerprint())
+
+    def torn(obj, fh, *a, **k):
+        fh.write(b"\x80\x05half a pickle")
+        raise OSError("disk full")
+
+    monkeypatch.setattr(build_index.pickle, "dump", torn)
+    with pytest.raises(OSError):
+        build_index.save_cache(_cache(), build_index.cache_fingerprint(), entries)
+    assert _cache().read_bytes() == before
+
+
+def test_orphaned_temp_files_from_a_killed_run_are_swept(vault, monkeypatch):
+    """Catches a SIGKILL's leftovers piling up: the atomic writes' temp files
+    survive a kill (no cleanup runs), at about 16 MB for the index and 32 MB
+    for the cache. Only this index's own temp files older than an hour go;
+    a fresh one may belong to a build running right now."""
+    build_index.build_index()
+    out = _index().parent
+    old = [out / ".archive_index.parquet.abc123.tmp",
+           out / ".archive_index.cache.pickle.def456.tmp",
+           out / ".archive_index.status.json.ghi789.tmp"]
+    fresh = out / ".archive_index.parquet.zzz999.tmp"
+    others = [out / ".other_index.parquet.abc.tmp", out / "archive_index.parquet.tmp",
+              out / "notes.tmp"]
+    for path in old + [fresh] + others:
+        path.write_bytes(b"x")
+    two_hours_ago = __import__("time").time() - 7200
+    for path in old + others:
+        os.utime(path, (two_hours_ago, two_hours_ago))
+    assert build_index.build_index() == 0
+    assert not any(p.exists() for p in old), [p.name for p in old if p.exists()]
+    assert fresh.exists() and all(p.exists() for p in others)
+
+
+def test_each_phase_line_carries_a_timestamp(vault, capsys):
+    """Catches a log that cannot be split by phase. Run D's 44 minutes could
+    only be apportioned by estimate because no line said when it was printed;
+    each phase line now carries the wall clock and the seconds since start."""
+    import re
+    build_index.build_index()
+    out = capsys.readouterr().out
+    stamped = re.compile(r"^\[\d\d:\d\d:\d\d \+\d+\.\ds\] ")
+    for phase in ("Scanning vault at", "Mode: ", "Found 7 Markdown files",
+                  "Re-read 7 of 7 files", "Cache saved", "Deduped:", "Index saved to"):
+        lines = [l for l in out.splitlines() if phase in l]
+        assert lines and all(stamped.match(l) for l in lines), (phase, lines)
+    assert re.search(r"imports took \d+\.\ds", out), "the import time is not logged"
+
+
+def test_the_index_and_status_files_are_readable_as_before_and_the_cache_is_private(vault):
+    """Catches the atomic writes changing the files' modes. mkstemp creates
+    0600, so the index and status file went from the umask's 0644 to 0600 -
+    harmless while every reader is this user, a surprise the day one is not.
+    They follow the umask, as a plain write did; the cache stays 0600 because
+    it is a pickle only this script should load."""
+    import stat as st
+    umask = os.umask(0)
+    os.umask(umask)
+    build_index.build_index()
+    expected = 0o666 & ~umask
+    assert st.S_IMODE(_index().stat().st_mode) == expected
+    assert st.S_IMODE(build_index.status_path_for(_index()).stat().st_mode) == expected
+    assert st.S_IMODE(_cache().stat().st_mode) == 0o600
+
+
+def test_a_cache_reached_through_a_symlink_is_not_loaded(vault, parses, tmp_path):
+    """Catches a pickle being loaded from somewhere other than the index's own
+    directory. Unpickling runs code, so the cache is trusted only as the file
+    this script wrote beside the index - not a link to elsewhere."""
+    build_index.build_index()
+    elsewhere = tmp_path / "elsewhere.pickle"
+    _cache().rename(elsewhere)
+    _cache().symlink_to(elsewhere)
+    parses.clear()
+    assert build_index.build_index() == 0
+    assert len(parses) == 7, "a symlinked cache was trusted"
+
+
+def test_a_cache_owned_by_another_user_is_not_loaded(vault, parses, monkeypatch):
+    """Catches a pickle written by someone else being loaded: unpickling it
+    would run their code as this user."""
+    build_index.build_index()
+    real_uid = os.getuid()
+    monkeypatch.setattr(build_index.os, "getuid", lambda: real_uid + 1)
+    parses.clear()
+    assert build_index.build_index() == 0
+    assert len(parses) == 7, "another user's cache was trusted"
