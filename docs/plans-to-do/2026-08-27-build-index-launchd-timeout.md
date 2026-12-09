@@ -71,7 +71,11 @@ changed) and 44m37s under `taskpolicy -b` (25 files re-read).
       minutes (`matter-sync.err.log`: "Rebuilding Parquet index" to "Index
       rebuilt"; the last line names `incremental` and how many files it re-read).
       Holds with the plist priority change proposed on the PR; under the current
-      background policy a busy morning can still take about 45 minutes.
+      background policy a busy morning can still take about 45 minutes. If it
+      is slow, the phase lines' timestamps (`[HH:MM:SS +N.Ns]`, and "imports
+      took" on the first line) say which phase took the time.
+- [ ] If the plist priority change is approved, apply it outside 07:30 to
+      about 09:30: `launchctl bootout` kills a running instance of the job.
 - [ ] The second nightly does the same (done_when above).
 - [ ] The nightly heartbeat carries `"index_stale": null` on a good night.
 - [ ] The live home page shows no stale note and its dateline reads today.
