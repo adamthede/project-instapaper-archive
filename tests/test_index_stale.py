@@ -404,3 +404,133 @@ def test_the_note_names_its_colour_through_the_one_palette(synth_dir, index_file
     rules = "".join(re.findall(r"\.stale[^{}]*\{[^{}]*\}", css))
     assert rules, "no .stale rules in the stylesheet"
     assert "#fb7185" not in rules and "var(--rose)" in rules
+
+
+# ---------------------------------------------------------------------------
+# review of PR #33: what the first pass left unpinned
+# ---------------------------------------------------------------------------
+
+def _stale_since_the_fourth(index_path, monkeypatch):
+    _clock(monkeypatch, GOOD, FIRST_FAIL, LAST_FAIL)
+    index_status.record_success(index_path, mode="incremental")
+    index_status.record_failure(index_path, "build_index.py timed out after 1h")
+    index_status.record_failure(index_path, "build_index.py timed out after 1h")
+
+
+@pytest.mark.parametrize("failure", ["vault unmounted", "auth error", "interrupted"])
+def test_a_night_that_fails_before_the_legs_still_names_the_stale_index(
+        main_harness, monkeypatch, tmp_path, failure):
+    """Catches the early-failure heartbeat writing index_stale: null over a
+    stale index. null means "current", so a night that never reached the legs
+    (drive unmounted, Matter auth, Ctrl-C) made a confident wrong claim in the
+    channel the cockpit reads."""
+    from matter.errors import MatterAuthError
+    exporter, hb = main_harness
+    _stale_since_the_fourth(exporter.INDEX_PATH, monkeypatch)
+    if failure == "vault unmounted":
+        monkeypatch.setenv("INSTAPAPER_VAULT_PATH", str(tmp_path / "not-mounted"))
+        monkeypatch.setattr(exporter, "run_sync", sync_module.run_sync)
+    else:
+        exc = MatterAuthError("token rejected") if failure == "auth error" else KeyboardInterrupt()
+
+        def raises(config, client=None):
+            raise exc
+
+        monkeypatch.setattr(exporter, "run_sync", raises)
+    assert exporter.main() == 2
+    written = json.loads(hb.read_text())
+    assert written["outcome"] == "fail"
+    assert written["index_stale"] is not None, "a stale index reported as current"
+    assert written["index_stale"]["last_rebuilt"] == GOOD
+    assert written["index_stale"]["failing_since"] == FIRST_FAIL
+
+
+def test_a_quiet_night_after_a_good_rebuild_skips_the_rebuild(exporter, monkeypatch):
+    """Catches the retry being owed whenever a status file exists. After the
+    first good night there always is one, so the leg would run every night and
+    bring back the nightly walk this PR removes. The other skip test has no
+    status file at all, so it cannot tell the two apart."""
+    calls = []
+    monkeypatch.setattr(exporter.sync_module, "enrich_local", lambda _r: False)
+    monkeypatch.setattr(exporter.sync_module, "rebuild_index",
+                        lambda _r: calls.append(1) or True)
+    monkeypatch.setattr(exporter.sync_module, "rebuild_site", lambda _r: True)
+    monkeypatch.setattr(exporter.sync_module, "deploy_site", lambda _r: True)
+    _clock(monkeypatch, FIRST_FAIL, LAST_FAIL)
+    index_status.record_failure(exporter.INDEX_PATH, "timed out")
+    index_status.record_success(exporter.INDEX_PATH, mode="incremental")
+    assert index_status.status_path(exporter.INDEX_PATH).exists()
+    legs = exporter.run_post_sync_legs(_Args(), _quiet_night())
+    assert calls == [] and "rebuild_index" not in legs
+
+
+def test_a_rebuild_with_no_interpreter_is_recorded(repo, monkeypatch):
+    """Catches the no-interpreter branch returning False without a record."""
+    monkeypatch.setattr(sync_module, "_venv_python", lambda *_a, **_k: None)
+    assert sync_module.rebuild_index(repo) is False
+    assert "interpreter" in index_status.staleness(_repo_index(repo)).reason
+
+
+def test_a_rebuild_with_the_script_missing_is_recorded(repo):
+    """Catches the script-missing branch returning False without a record."""
+    (repo / "scripts" / "core" / "build_index.py").unlink()
+    assert sync_module.rebuild_index(repo) is False
+    assert "not found" in index_status.staleness(_repo_index(repo)).reason
+
+
+def test_an_index_written_at_the_moment_of_the_failure_is_current(tmp_path, monkeypatch):
+    """Catches the boundary moving from >= to >: with no success recorded, an
+    index file written at the very instant the failure was logged is the
+    newer evidence, and the page must not call it stale."""
+    idx = tmp_path / "archive_index.parquet"
+    idx.write_bytes(b"PAR1")
+    _clock(monkeypatch, LAST_FAIL)
+    index_status.record_failure(idx, "build_index.py exited 1")
+    moment = datetime(2026, 12, 8, 12, 0, tzinfo=timezone.utc).timestamp()
+    os.utime(idx, (moment, moment))
+    assert index_status.staleness(idx) is None
+
+
+@pytest.fixture
+def six_hours_behind_utc():
+    """A machine clock at UTC-6, as the Mac this runs on is all winter."""
+    import time
+    old = os.environ.get("TZ")
+    os.environ["TZ"] = "Etc/GMT+6"
+    time.tzset()
+    yield
+    if old is None:
+        os.environ.pop("TZ", None)
+    else:
+        os.environ["TZ"] = old
+    time.tzset()
+
+
+def test_the_note_gives_local_dates_and_stops_on_the_last_good_one(six_hours_behind_utc):
+    """Catches the note's dates being UTC, and its body naming the wrong day.
+    A rebuild at 03:30Z on 4 Dec happened on the evening of 3 Dec here, which
+    is the date every other page shows; and the numbers stop on the last good
+    rebuild, not on the first failure."""
+    import htmlkit
+    stale = index_status.Staleness(
+        last_rebuilt=datetime(2026, 12, 4, 3, 30, tzinfo=timezone.utc),
+        failing_since=datetime(2026, 12, 5, 3, 30, tzinfo=timezone.utc),
+        last_attempt=datetime(2026, 12, 8, 3, 30, tzinfo=timezone.utc),
+        reason="build_index.py timed out after 1h", attempts=4)
+    note = htmlkit.stale_note(stale)
+    assert "Index last rebuilt 3 December 2026" in note
+    assert "failing since 4 December" in note
+    assert "chart on this page stops on 3 December." in note
+    assert htmlkit.stale_as_of(stale) == "3 December 2026"
+
+
+def test_the_weeks_index_carries_no_note_when_the_cover_is_the_home_page(
+        synth_dir, index_file, tmp_path, monkeypatch):
+    """Catches the note spreading to /weeks/ when a cover exists: the mockup
+    puts it on the home page only."""
+    _stale(index_file, monkeypatch)
+    out = tmp_path / "_site"
+    page = _build(synth_dir, index_file, out)
+    assert "A Reading Life" in page and 'class="stale"' in page, "precondition: a cover"
+    weeks = (out / "weeks" / "index.html").read_text(encoding="utf-8")
+    assert 'class="stale"' not in weeks

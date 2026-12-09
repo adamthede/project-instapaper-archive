@@ -229,6 +229,9 @@ def _record_failure(args, message: str, freshness_status="not checked") -> None:
     result = SyncResult(started_at=moment, finished_at=moment,
                         outcome="fail", error_message=message,
                         freshness=freshness_status)
+    # The night never reached the index leg, but the site it left up may be
+    # built on a stale index; null would claim it is current (review of #33).
+    result.index_stale = _index_stale()
     write_heartbeat(Path(args.heartbeat).expanduser(), result)
 
 
