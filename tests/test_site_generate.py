@@ -397,27 +397,6 @@ def test_mixed_provenance_note_renders_count_and_escapes(synth_dir):
     assert "onerror" not in gen.render_week(m)  # coerces to 0, renders nothing
 
 
-def test_reread_rows_are_marked_with_their_first_read(synth_dir):
-    # Issue #34: re-reads count as read, but the week page must tell them
-    # apart from first reads. Older week files carry no reread key at all.
-    m = gen.load_weeks(synth_dir)[0]
-    assert "opened again" not in gen.render_week(m).lower()
-    m["articles"][1].update(reread=True, first_read="2023-11-25")
-    html_out = gen.render_week(m).lower()
-    rows = [r for r in html_out.split('class="row') if 'class="t"' in r]
-    two = next(r for r in rows if ">two<" in r)
-    one = next(r for r in rows if "one &lt;script" in r)
-    assert "opened again" in two and "first read nov\u00a025,\u00a02023" in two
-    assert "opened again" not in one
-
-
-def test_a_reread_with_an_unknown_first_read_still_says_opened_again(synth_dir):
-    m = gen.load_weeks(synth_dir)[0]
-    m["articles"][1].update(reread=True, first_read=None)
-    html_out = gen.render_week(m).lower()
-    assert "opened again" in html_out and "first read" not in html_out
-
-
 def test_data_note_renders_escaped_in_the_header(synth_dir):
     m = gen.load_weeks(synth_dir)[0]
     assert "provenance label" not in gen.render_week(m)

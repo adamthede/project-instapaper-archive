@@ -993,9 +993,9 @@ def rebuild_site(repo_root: Path) -> bool:
     """Regenerate _site from the vault's synthesis files.
 
     Unconditional when asked, unlike the index rebuild: the WEEKLY synthesis
-    job (Sundays 20:00) writes new week files that this nightly never sees in
-    its own sync counters, so gating on `result.new` would leave Monday's site
-    missing Sunday's digest. A no-change regeneration is ~1 minute of local
+    job (Mondays 09:00) writes new week files that this nightly never sees in
+    its own sync counters, so gating on `result.new` would leave the site
+    missing the week's digest. A no-change regeneration is ~1 minute of local
     I/O, which is cheaper than reasoning about every upstream writer.
 
     generate.py renders to a temp dir and swaps atomically, so a failure here
