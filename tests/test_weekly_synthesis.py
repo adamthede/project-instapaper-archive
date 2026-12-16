@@ -161,20 +161,6 @@ def test_synthesize_uses_prose_temperature(monkeypatch):
     assert seen == {"t": 0.7, "m": 1200}
 
 
-def test_week_rereads_counts_only_recorded_in_window(tmp_path):
-    manifest = {"items": {
-        "in": {"reread_date": "2026-08-12", "reread_recorded": True},
-        "out": {"reread_date": "2026-08-01", "reread_recorded": True},
-        "unrecorded": {"reread_date": "2026-08-13", "reread_recorded": False},
-    }}
-    (tmp_path / ".matter_manifest.json").write_text(json.dumps(manifest))
-    assert ws.week_rereads(tmp_path, dt.date(2026, 8, 10), dt.date(2026, 8, 16)) == 1
-
-
-def test_week_rereads_missing_manifest_is_zero(tmp_path):
-    assert ws.week_rereads(tmp_path, dt.date(2026, 8, 10), dt.date(2026, 8, 16)) == 0
-
-
 # ---- end-to-end with a fake model ------------------------------------------
 
 @pytest.fixture
@@ -333,3 +319,238 @@ def test_legacy_source_is_proxy_even_with_an_archive_date(fake_run, monkeypatch,
                            str(tmp_path / "syn"), "--no-heartbeat"])
     text = (tmp_path / "syn" / "2026-W33.md").read_text()
     assert "date_precision: publication-proxy" in text
+
+
+# ---- re-reads count as read this week (issue #34) ---------------------------
+#
+# Invented articles throughout. A re-read is a Matter item whose URL matched an
+# article the archive already had; the sync records it in the manifest as
+# skipped_reason=duplicate_url with reread_date = the UTC date of Matter's
+# updated_at, and annotates the existing file's `matter_reread_at` list.
+
+import frontmatter  # noqa: E402
+
+W50_SUNDAY_2000_CST = dt.datetime(2026, 12, 14, 2, 0, tzinfo=dt.timezone.utc)
+WEDNESDAY_AFTER = dt.datetime(2026, 12, 16, 19, 0, tzinfo=dt.timezone.utc)
+
+
+def reread_item(path, url, date, status="already-in-file"):
+    return {"skipped_reason": "duplicate_url", "duplicate_of": str(path), "url": url,
+            "updated_at": f"{date}T15:20:47Z", "reread_date": date,
+            "reread_recorded": status == "recorded", "reread_status": status,
+            "checked_at": "2026-12-16T13:32:15Z"}
+
+
+@pytest.fixture
+def rr(tmp_path, monkeypatch):
+    """Builds an index + vault manifest, runs main(), returns what it wrote."""
+    vault = tmp_path / "vault"
+    (vault / "Archived").mkdir(parents=True)
+    out_dir = vault / "synthesis"
+    idx = tmp_path / "archive_index.parquet"
+    seen = {}
+
+    def fake_synth(prompt):
+        seen["prompt"] = prompt
+        return "A woven digest."
+
+    monkeypatch.setattr(ws, "INDEX_PATH", idx)
+    monkeypatch.setattr(ws, "HEARTBEAT", tmp_path / "hb.json")
+    monkeypatch.setattr(ws, "synthesize", fake_synth)
+    monkeypatch.setenv("INSTAPAPER_VAULT_PATH", str(vault))
+
+    class R:
+        pass
+    r = R()
+    r.vault, r.out_dir, r.idx, r.seen, r.tmp = vault, out_dir, idx, seen, tmp_path
+
+    def old_article(name, url, first_read="2023-11-25", words=2380, history=None):
+        """An Instapaper-era file the archive holds, plus its index row."""
+        path = vault / "Archived" / f"{name}.md"
+        meta = {"title": name, "original_url": url, "date_archived": first_read}
+        if history:
+            meta["matter_reread_at"] = history
+        path.write_text(frontmatter.dumps(frontmatter.Post("body", **meta)), encoding="utf-8")
+        return {"title": name, "source": "instapaper", "url": url, "word_count": words,
+                "date_archived": first_read, "date_saved": "2023-10-12",
+                "file_path": str(path), "topics": ["ideas"], "summary": "An old favourite."}
+
+    def run(rows, items, week="2026-W50", now=WEDNESDAY_AFTER,
+            watermark="2026-12-16T13:30:06Z", extra=()):
+        make_df(rows).to_parquet(idx)
+        manifest = {"items": items, "watermark": watermark}
+        (vault / ".matter_manifest.json").write_text(json.dumps(manifest))
+        monkeypatch.setattr(ws, "_utcnow", lambda: now)
+        rc = run_main(monkeypatch, ["--week", week, *extra])
+        out = out_dir / f"{week}.md"
+        r.post = frontmatter.load(out) if out.exists() else None
+        r.hb = json.loads((tmp_path / "hb.json").read_text()) if (tmp_path / "hb.json").exists() else None
+        return rc
+
+    r.old_article, r.run = old_article, run
+    return r
+
+
+def test_a_week_of_rereads_alone_gets_a_summary(rr):
+    """Scenario: a week with no newly archived article and several re-reads.
+
+    Both records carry reread_recorded=False, as every re-read does from its
+    second night on; the old `week_rereads` filter on it counted 0 of W50's 16."""
+    a = rr.old_article("An Old Favourite", "https://example.org/old-favourite")
+    b = rr.old_article("Another Classic", "https://example.net/classic",
+                       first_read="2024-02-17", words=1971)
+    rc = rr.run([a, b], {
+        "itm_1": reread_item(a["file_path"], a["url"], "2026-12-10"),
+        "itm_2": reread_item(b["file_path"], b["url"], "2026-12-12"),
+    })
+    assert rc == 0
+    assert rr.post is not None, "a re-read-only week must get a summary"
+    meta = rr.post.metadata
+    assert meta["article_count"] == 2
+    assert meta["new_reads"] == 0 and meta["rereads"] == 2
+    by_title = {x["title"]: x for x in meta["articles"]}
+    assert by_title["An Old Favourite"]["reread"] is True
+    assert by_title["An Old Favourite"]["first_read"] == "2023-11-25"
+    assert by_title["An Old Favourite"]["date_read"] == "2026-12-10"
+    assert by_title["Another Classic"]["first_read"] == "2024-02-17"
+    assert rr.hb["outcome"] == "ok" and rr.hb["articles"] == 2
+
+
+def test_new_reads_and_rereads_are_told_apart_and_never_doubled(rr):
+    """Scenario: new reads and re-reads together."""
+    old = rr.old_article("An Old Favourite", "https://example.org/old-favourite")
+    new = {"title": "Fresh Piece", "url": "https://example.com/fresh",
+           "date_archived": "2026-12-13", "word_count": 900,
+           "file_path": str(rr.vault / "matter" / "fresh.md")}
+    rc = rr.run([old, new], {
+        # Two Matter items for the same old article, on two days.
+        "itm_a": reread_item(old["file_path"], old["url"], "2026-12-09"),
+        "itm_b": reread_item(old["file_path"], old["url"] + "?utm_source=x", "2026-12-11"),
+        # A re-read event naming the article that is also a new read this week.
+        "itm_c": reread_item(new["file_path"], new["url"], "2026-12-13"),
+    })
+    assert rc == 0
+    arts = rr.post.metadata["articles"]
+    titles = [x["title"] for x in arts]
+    assert sorted(titles) == ["An Old Favourite", "Fresh Piece"], titles
+    fresh = next(x for x in arts if x["title"] == "Fresh Piece")
+    assert "reread" not in fresh, "a first read is not marked as a re-read"
+    old_row = next(x for x in arts if x["title"] == "An Old Favourite")
+    assert old_row["reread"] is True and old_row["date_read"] == "2026-12-11"
+    assert rr.post.metadata["new_reads"] == 1 and rr.post.metadata["rereads"] == 1
+
+
+def test_stale_data_on_sunday_evening_is_stated_with_its_age(rr, capsys):
+    """Scenario: an article finished Sunday afternoon, after the 07:30 sync.
+
+    The job cannot see it, so it must say plainly how old its data is."""
+    a = rr.old_article("An Old Favourite", "https://example.org/old-favourite")
+    rc = rr.run([a], {"itm_1": reread_item(a["file_path"], a["url"], "2026-12-10")},
+                now=W50_SUNDAY_2000_CST, watermark="2026-12-13T13:30:00Z")
+    assert rc == 0
+    meta = rr.post.metadata
+    assert meta["data_complete"] is False
+    assert meta["data_as_of"] == "2026-12-13T13:30:00Z"
+    assert "12.5 hours" in meta["data_note"]
+    assert rr.hb["data_complete"] is False and rr.hb["data_age_hours"] == 12.5
+    assert "12.5 hours" in capsys.readouterr().out
+
+
+def test_data_synced_after_the_week_closed_carries_no_note(rr):
+    a = rr.old_article("An Old Favourite", "https://example.org/old-favourite")
+    # Watermark is Monday 00:00 UTC exactly: every UTC date of the week is in.
+    rr.run([a], {"itm_1": reread_item(a["file_path"], a["url"], "2026-12-10")},
+           watermark="2026-12-14T00:00:00Z")
+    meta = rr.post.metadata
+    assert meta["data_complete"] is True
+    assert "data_note" not in meta
+
+
+def test_a_failed_index_rebuild_makes_the_data_as_old_as_the_last_good_one(rr):
+    new = {"title": "Fresh Piece", "url": "https://example.com/fresh",
+           "date_archived": "2026-12-09", "word_count": 900}
+    (rr.tmp / "archive_index.status.json").write_text(json.dumps({
+        "last_success": {"at": "2026-12-11T13:35:00Z"},
+        "last_failure": {"at": "2026-12-15T13:40:00Z", "since": "2026-12-12T13:40:00Z",
+                         "reason": "timed out", "attempts": 4},
+    }))
+    rr.run([new], {}, watermark="2026-12-16T13:30:06Z")
+    meta = rr.post.metadata
+    assert meta["data_as_of"] == "2026-12-11T13:35:00Z"
+    assert meta["data_complete"] is False
+    assert "index" in meta["data_note"]
+
+
+def test_a_truly_empty_week_is_said_in_the_log_and_heartbeat(rr, capsys):
+    """Scenario: no new reads and no re-reads."""
+    a = rr.old_article("An Old Favourite", "https://example.org/old-favourite")
+    rc = rr.run([a], {"itm_1": reread_item(a["file_path"], a["url"], "2026-11-20")})
+    assert rc == 0
+    assert rr.post is None
+    assert "no articles read" in capsys.readouterr().out
+    assert rr.hb["outcome"] == "ok" and rr.hb["articles"] == 0
+
+
+def test_catch_up_run_by_hand_writes_the_week(rr):
+    """Scenario: catch-up. Run for 2026-W50 on the Wednesday after."""
+    a = rr.old_article("An Old Favourite", "https://example.org/old-favourite")
+    rc = rr.run([a], {"itm_1": reread_item(a["file_path"], a["url"], "2026-12-13")},
+                week="2026-W50", now=WEDNESDAY_AFTER)
+    assert rc == 0
+    assert (rr.out_dir / "2026-W50.md").exists()
+    assert rr.post.metadata["week"] == "2026-W50"
+
+
+def test_an_earlier_reread_overwritten_in_the_manifest_is_found_in_the_file(rr):
+    # The manifest keeps only the LATEST reread_date per item. Opened in W50
+    # and again in W51, the W50 open survives only in the file's history.
+    a = rr.old_article("An Old Favourite", "https://example.org/old-favourite",
+                       history=["2026-12-09", "2026-12-15"])
+    rr.run([a], {"itm_1": reread_item(a["file_path"], a["url"], "2026-12-15")})
+    assert rr.post is not None
+    (art,) = rr.post.metadata["articles"]
+    assert art["reread"] is True and art["date_read"] == "2026-12-09"
+
+
+def test_an_unmatched_reread_is_counted_and_said(rr):
+    a = rr.old_article("An Old Favourite", "https://example.org/old-favourite")
+    rr.run([a], {
+        "itm_1": reread_item(a["file_path"], a["url"], "2026-12-10"),
+        "itm_2": reread_item(rr.vault / "Archived" / "gone.md", "https://example.org/gone", "2026-12-11"),
+    })
+    meta = rr.post.metadata
+    assert meta["rereads"] == 1
+    assert meta["rereads_unresolved"] == 1
+    assert "could not be found" in meta["data_note"]
+
+
+@pytest.mark.parametrize("manifest_text", ["{not json", None])
+def test_an_unreadable_manifest_fails_visibly_and_writes_nothing(rr, monkeypatch, manifest_text):
+    # The manifest is now where a week's re-reads come from: without it a
+    # re-read-only week would read as "nothing read", a confident page from
+    # partial data. Corrupt or missing, the run fails and says which input.
+    new = {"title": "Fresh Piece", "url": "https://example.com/fresh",
+           "date_archived": "2026-12-09", "word_count": 900}
+    make_df([new]).to_parquet(rr.idx)
+    if manifest_text is not None:
+        (rr.vault / ".matter_manifest.json").write_text(manifest_text)
+    with pytest.raises(SystemExit) as exc:
+        run_main(monkeypatch, ["--week", "2026-W50"])
+    assert exc.value.code not in (0, None)
+    assert not (rr.out_dir / "2026-W50.md").exists()
+    hb = json.loads((rr.tmp / "hb.json").read_text())
+    assert hb["outcome"] == "fail" and "manifest" in hb["error"]
+
+
+def test_the_prompt_marks_rereads_without_overclaiming():
+    rows = pd.DataFrame([
+        {"title": "Fresh", "word_count": 900, "topics": ["t"], "summary": "s", "reread": False},
+        {"title": "Old", "word_count": 2000, "topics": ["t"], "summary": "s", "reread": True,
+         "first_read": "2023-11-25"},
+    ])
+    prompt = ws.build_weekly_prompt("2026-W50", rows, "")
+    old_line = next(line for line in prompt.splitlines() if "“Old”" in line)
+    fresh_line = next(line for line in prompt.splitlines() if "“Fresh”" in line)
+    assert "opened again" in old_line and "2023-11-25" in old_line
+    assert "opened again" not in fresh_line
+    assert "do not say" in prompt.lower()

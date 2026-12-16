@@ -29,15 +29,25 @@ import os
 import sys
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+# scripts/, for the stdlib-only `matter` package (URL normalization, index status).
+sys.path.insert(1, str(Path(__file__).resolve().parents[1]))
 from enrich_archive_local import PINNED_MODEL, _locked_completion  # noqa: E402
 from enrich_archive_gemini import INDEX_PATH  # noqa: E402
+from matter import index_status  # noqa: E402
+from matter.normalize import normalize_url  # noqa: E402
 
 HEARTBEAT = Path.home() / "Library" / "Logs" / "MatterSync" / "weekly-synthesis-heartbeat.json"
+MANIFEST_NAME = ".matter_manifest.json"
 TOP_N = 5
 MAX_HIGHLIGHT_CHARS = 4000
+
+
+def _utcnow():
+    return dt.datetime.now(dt.timezone.utc)
 
 
 def default_week(today=None):
@@ -113,19 +123,173 @@ def top_values(series_of_lists, n=TOP_N):
     return [{"name": v, "count": c} for v, c in ranked[:n] if c >= 2]
 
 
-def week_rereads(vault, start, end):
-    """Re-reads recorded in the window, from the sync manifest. Zero on any
-    trouble - this is a nice-to-have stat, never a reason to fail the run."""
+def load_manifest(vault):
+    """The Matter sync's manifest: where a week's re-reads come from, and its
+    watermark says how fresh the data is. Missing or unreadable fails the run
+    (issue #34): without it a re-read-only week would read as "nothing read"."""
+    path = Path(vault) / MANIFEST_NAME
     try:
-        manifest = json.loads((Path(vault) / ".matter_manifest.json").read_text())
-        n = 0
-        for item in manifest.get("items", {}).values():
-            d = item.get("reread_date")
-            if d and item.get("reread_recorded") and start.isoformat() <= d <= end.isoformat():
-                n += 1
-        return n
-    except Exception:
-        return 0
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict) or not isinstance(data.get("items"), dict):
+            raise ValueError("no items")
+    except (OSError, ValueError) as e:
+        sys.exit(f"Matter manifest unreadable ({path}): {e}. Re-reads cannot be "
+                 "counted, so no summary was written.")
+    return data
+
+
+def _history_date(paths, lo, hi):
+    """Latest `matter_reread_at` date inside [lo, hi] from the first readable
+    file, or None. Raises OSError when no file can be read."""
+    import frontmatter
+    last_error = None
+    for p in paths:
+        try:
+            dates = frontmatter.load(p).metadata.get("matter_reread_at") or []
+        except Exception as e:  # noqa: BLE001 - unreadable/unparseable file
+            last_error = e
+            continue
+        if isinstance(dates, (str, dt.date)):
+            dates = [dates]
+        inside = [str(d)[:10] for d in dates if lo <= str(d)[:10] <= hi]
+        return max(inside) if inside else None
+    raise OSError(f"no readable file among {paths}: {last_error}")
+
+
+def select_rereads(df, items, vault, start, end):
+    """The week's re-read articles as index rows, plus (events found, events
+    that could not be resolved to an article).
+
+    The manifest keeps only an item's LATEST re-read date, so an item dated
+    after the window may also have been opened inside it; its file's
+    `matter_reread_at` history says. That costs no file reads on the Sunday
+    run (nothing is dated after today) and one per later-dated item on a
+    catch-up run.
+
+    `reread_recorded` is NOT a filter: it means the sync wrote the annotation
+    that night, and is False from the second night on (already-recorded /
+    already-in-file) - 987 of 998 real records on 16 Dec 2026."""
+    lo, hi = start.isoformat(), end.isoformat()
+    first_read = derive_date_read(df)
+    by_path = {p: i for i, p in df["file_path"].items() if isinstance(p, str)}
+    by_url = {}
+    for i, u in df["url"].items():
+        key = normalize_url(u) if isinstance(u, str) else None
+        if key:
+            by_url.setdefault(key, []).append(i)
+
+    def locate(item):
+        dup = item.get("duplicate_of")
+        if dup:
+            p = Path(dup) if Path(dup).is_absolute() else Path(vault) / dup
+            if str(p) in by_path:
+                return by_path[str(p)], p
+        cands = by_url.get(normalize_url(item.get("url")) or "", [])
+        if not cands:
+            return None, None
+        # Several index copies of one URL: the earliest-read one is the first read.
+        best = min(cands, key=lambda i: (pd.isna(first_read[i]), first_read[i] if pd.notna(first_read[i]) else 0))
+        return best, (Path(dup) if dup else None)
+
+    picked, found, unresolved = {}, 0, 0
+    for item in items.values():
+        if not isinstance(item, dict) or not isinstance(item.get("reread_date"), str):
+            continue
+        d = item["reread_date"]
+        if d < lo:
+            continue
+        i, dup_path = locate(item)
+        if d > hi:
+            if i is None:
+                continue  # not in the index: could never be listed anyway
+            paths = [p for p in (dup_path, df.at[i, "file_path"]) if p]
+            try:
+                d = _history_date(paths, lo, hi)
+            except OSError:
+                unresolved += 1
+                continue
+            if d is None:
+                continue
+        elif i is None:
+            unresolved += 1
+            continue
+        found += 1
+        if picked.get(i, "") < d:
+            picked[i] = d
+
+    out = df.loc[list(picked)].copy()
+    out["first_read"] = first_read.loc[list(picked)]
+    out["date_read"] = pd.to_datetime(pd.Series([picked[i] for i in picked], index=out.index, dtype=object))
+    out["reread"] = True
+    if "content_corrupted" in out.columns:
+        out = out[out["content_corrupted"] != True]  # noqa: E712
+    return out, found, unresolved
+
+
+def _article_key(row):
+    return normalize_url(row.get("url")) if isinstance(row.get("url"), str) else None
+
+
+def combine_reads(new_rows, reread_rows):
+    """New reads and re-reads, each article once. A re-read of something
+    first read this week is that first read; two index copies or two Matter
+    items for one URL are one article, listed at its latest open."""
+    new_rows = new_rows.assign(reread=False)
+    taken = {k for k in (_article_key(r) for _, r in new_rows.iterrows()) if k}
+    keep, seen = [], set()
+    for label, r in reread_rows.sort_values("date_read", ascending=False).iterrows():
+        k = _article_key(r) or f"row:{label}"
+        if k in taken or k in seen or label in new_rows.index:
+            continue
+        seen.add(k)
+        keep.append(label)
+    rows = pd.concat([new_rows, reread_rows.loc[keep]]) if keep else new_rows
+    return rows.sort_values("date_read", kind="stable")
+
+
+def data_as_of(manifest, index_path):
+    """(moment, source) the week's data is current to. The manifest watermark
+    is the start of the last Matter sync that finished with no errors; when
+    the index rebuild has failed since, the last good rebuild is older and
+    wins. (None, None) when neither is known."""
+    raw = manifest.get("watermark")
+    try:
+        wm = dt.datetime.fromisoformat(str(raw).replace("Z", "+00:00")) if raw else None
+        if wm is not None and wm.tzinfo is None:
+            wm = wm.replace(tzinfo=dt.timezone.utc)
+    except ValueError:
+        wm = None
+    stale = index_status.staleness(index_path)
+    if stale and stale.last_rebuilt and (wm is None or stale.last_rebuilt < wm):
+        return stale.last_rebuilt, "index"
+    return wm, ("matter" if wm else None)
+
+
+def freshness_fields(as_of, source, now, end, unresolved):
+    """Frontmatter/heartbeat fields saying how complete the week's data is,
+    and the plain-words note when it is not. Matter dates are UTC days, so
+    the week is complete once the data reaches the next Monday 00:00 UTC."""
+    closes = dt.datetime.combine(end + dt.timedelta(days=1), dt.time(0), tzinfo=dt.timezone.utc)
+    fields = {"data_as_of": None, "data_age_hours": None,
+              "data_complete": bool(as_of and as_of >= closes)}
+    notes = []
+    if as_of is None:
+        notes.append("When Matter was last synced is unknown, so late reading this week may be missing.")
+    else:
+        fields["data_as_of"] = as_of.astimezone(dt.timezone.utc).isoformat().replace("+00:00", "Z")
+        fields["data_age_hours"] = round((now - as_of).total_seconds() / 3600, 1)
+        if not fields["data_complete"]:
+            what = ("Matter was last synced" if source == "matter"
+                    else "The archive index was last rebuilt (rebuilds have failed since)")
+            when = as_of.astimezone().strftime("%a %b %-d, %H:%M %Z").strip()
+            notes.append(f"{what} {when}, {fields['data_age_hours']} hours before this "
+                         "summary: anything read after that is not counted here.")
+    if unresolved:
+        notes.append(f"{unresolved} article{'s' if unresolved != 1 else ''} opened again "
+                     f"could not be found in the archive, so {'they are' if unresolved != 1 else 'it is'} not listed.")
+    if notes:
+        fields["data_note"] = " ".join(notes)
+    return fields
 
 
 def source_host(url):
@@ -187,7 +351,22 @@ def safe_int(v):
     return 0 if pd.isna(v) else int(v)
 
 
+def is_reread(r):
+    """Rows lacking the column, or carrying NaN in it, are first reads."""
+    v = r.get("reread")
+    return isinstance(v, (bool, np.bool_)) and bool(v)
+
+
+def _iso_date(v):
+    return None if v is None or pd.isna(v) else pd.Timestamp(v).date().isoformat()
+
+
 MAX_PROMPT_ARTICLES = 40
+# Matter's updated_at is the only signal of a re-read, and any edit bumps it,
+# so the summary says "opened again", never "re-read" (issue #34).
+REREAD_PROMPT_NOTE = ("\nArticles marked \u201copened again\u201d were first read earlier and "
+                      "opened again in the reading app this week. The app does not record "
+                      "whether they were read through, so do not say they were re-read in full.\n")
 
 
 def build_weekly_prompt(week, rows, highlights):
@@ -199,12 +378,15 @@ def build_weekly_prompt(week, rows, highlights):
     for _, r in capped.iterrows():
         topics = ", ".join(as_list(r.get("topics"))[:4])
         summary = "" if pd.isna(r.get("summary")) else str(r.get("summary")).strip()
-        lines.append(f"- \u201c{r['title']}\u201d ({safe_int(r.get('word_count'))} words; {topics})\n  {summary}")
+        again = f"; opened again, first read {_iso_date(r.get('first_read'))}" if is_reread(r) else ""
+        lines.append(f"- \u201c{r['title']}\u201d ({safe_int(r.get('word_count'))} words; {topics}{again})\n  {summary}")
     omitted = len(rows) - len(capped)
     if omitted > 0:
         lines.append(f"(and {omitted} more articles this week, omitted for length)")
     articles_block = "\n".join(lines)
     highlight_block = f"\nThe reader's own highlights from this week:\n{highlights}\n" if highlights else ""
+    if any(is_reread(r) for _, r in capped.iterrows()):
+        highlight_block = REREAD_PROMPT_NOTE + highlight_block
     return f"""You are writing a weekly reading digest for the week {week}. Below are the articles one reader actually read this week, each with its summary and topics.{highlight_block}
 
 Articles read this week:
@@ -231,13 +413,13 @@ def prev_week_stats(out_dir, week):
         return None
 
 
-def write_heartbeat(outcome, week, article_count, error=None):
+def write_heartbeat(outcome, week, article_count, error=None, **extra):
     try:
         HEARTBEAT.parent.mkdir(parents=True, exist_ok=True)
         now = dt.datetime.now(dt.timezone.utc).isoformat().replace("+00:00", "Z")
         HEARTBEAT.write_text(json.dumps({
             "started_at": now, "finished_at": now, "outcome": outcome,
-            "week": week, "articles": article_count, "error": error,
+            "week": week, "articles": article_count, "error": error, **extra,
         }, indent=2))
     except OSError:
         pass
@@ -264,18 +446,38 @@ def _run(args):
         sys.exit(f"Index not found: {INDEX_PATH}")
 
     df = pd.read_parquet(INDEX_PATH)
-    rows = select_week(df, week)
+    new_rows = select_week(df, week)
+    # Re-reads count as read this week (Adam, 16 Dec 2026, issue #34). The
+    # manifest is their only source and its watermark says how fresh the
+    # week's data is; a dev run with only --out-dir has neither.
+    fresh = {}
+    if vault:
+        manifest = load_manifest(vault)
+        reread_rows, found, unresolved = select_rereads(df, manifest["items"], vault, start, end)
+        as_of, source = data_as_of(manifest, INDEX_PATH)
+        fresh = freshness_fields(as_of, source, _utcnow(), end, unresolved)
+    else:
+        print("INSTAPAPER_VAULT_PATH is not set: re-reads and data freshness not checked.",
+              file=sys.stderr)
+        reread_rows, found, unresolved = new_rows.iloc[0:0], 0, 0
+    rows = combine_reads(new_rows, reread_rows)
+    beat = {k: fresh[k] for k in ("data_as_of", "data_age_hours", "data_complete") if k in fresh}
+    if fresh.get("data_note"):
+        print(f"{week}: {fresh['data_note']}")
     if rows.empty:
         print(f"{week}: no articles read this week - nothing to synthesize.")
         if not args.no_heartbeat and not args.dry_run:
-            write_heartbeat("ok", week, 0)
+            write_heartbeat("ok", week, 0, **beat)
         return 0
 
     words = int(rows["word_count"].fillna(0).sum())
+    rereads = rows["reread"].astype(bool)
     # Date provenance (audit footnote): legacy-era rows have no archive
     # date - their date_read is a publication/save proxy, so historical
-    # digests must say so on the page rather than imply a read diary.
-    proxy = int((rows["date_archived"].isna() | rows["source"].astype(str).str.startswith("legacy")).sum())
+    # digests must say so on the page rather than imply a read diary. A
+    # re-read is dated by Matter whatever era the article came from.
+    proxy = int(((rows["date_archived"].isna() | rows["source"].astype(str).str.startswith("legacy"))
+                 & ~rereads).sum())
     if proxy == 0:
         precision = "read-dates"
     elif proxy == len(rows):
@@ -294,14 +496,20 @@ def _run(args):
         "top_topics": top_values(rows["topics"]),
         "top_people": top_values(rows["people"]),
         "top_orgs": top_values(rows["orgs"]),
-        "rereads_recorded": week_rereads(vault, start, end) if vault else 0,
+        # Re-read events found for the week, before de-duplication.
+        "rereads_recorded": found,
+        "new_reads": int((~rereads).sum()),
+        "rereads": int(rereads.sum()),
+        "rereads_unresolved": unresolved,
         "date_precision": precision,
         "proxy_dated_articles": proxy,
+        **fresh,
         "sources": top_sources(rows),
         "articles": [
             {"title": str(r["title"]), "url": "" if pd.isna(r.get("url")) else str(r.get("url")),
              "source": source_host(r.get("url")),
-             "words": safe_int(r.get("word_count")), "date_read": r["date_read"].date().isoformat()}
+             "words": safe_int(r.get("word_count")), "date_read": r["date_read"].date().isoformat(),
+             **({"reread": True, "first_read": _iso_date(r.get("first_read"))} if is_reread(r) else {})}
             for _, r in rows.iterrows()
         ],
     }
@@ -314,7 +522,7 @@ def _run(args):
     except Exception as e:
         print(f"Synthesis failed: {e}", file=sys.stderr)
         if not args.no_heartbeat and not args.dry_run:
-            write_heartbeat("fail", week, len(rows), error=str(e)[:300])
+            write_heartbeat("fail", week, len(rows), error=str(e)[:300], **beat)
         return 1
 
     import yaml
@@ -328,9 +536,10 @@ def _run(args):
     tmp = out_dir / f".{week}.md.tmp"
     tmp.write_text(doc, encoding="utf-8")
     tmp.replace(out)
-    print(f"Wrote {out} ({len(rows)} articles, {words} words read).")
+    print(f"Wrote {out} ({len(rows)} articles, {int(rereads.sum())} of them opened again, "
+          f"{words} words read).")
     if not args.no_heartbeat:
-        write_heartbeat("ok", week, len(rows))
+        write_heartbeat("ok", week, len(rows), **beat)
     return 0
 
 
