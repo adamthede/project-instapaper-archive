@@ -367,7 +367,9 @@ def rr(tmp_path, monkeypatch):
     def old_article(name, url, first_read="2023-11-25", words=2380, history=None):
         """An Instapaper-era file the archive holds, plus its index row."""
         path = vault / "Archived" / f"{name}.md"
-        meta = {"title": name, "original_url": url, "date_archived": first_read}
+        meta = {"title": name, "original_url": url}
+        if first_read:
+            meta["date_archived"] = first_read
         if history:
             meta["matter_reread_at"] = history
         path.write_text(frontmatter.dumps(frontmatter.Post("body", **meta)), encoding="utf-8")
@@ -399,21 +401,27 @@ def test_a_week_of_rereads_alone_gets_a_summary(rr):
     a = rr.old_article("An Old Favourite", "https://example.org/old-favourite")
     b = rr.old_article("Another Classic", "https://example.net/classic",
                        first_read="2024-02-17", words=1971)
-    rc = rr.run([a, b], {
+    # Instapaper row with no archive date: its first read is the save date,
+    # but THIS week's date is Matter's, so it is not proxy-dated.
+    c = rr.old_article("Saved Only", "https://example.com/saved-only", first_read=None)
+    rc = rr.run([a, b, c], {
         "itm_1": reread_item(a["file_path"], a["url"], "2026-12-10"),
         "itm_2": reread_item(b["file_path"], b["url"], "2026-12-12"),
+        "itm_3": reread_item(c["file_path"], c["url"], "2026-12-13"),
     })
     assert rc == 0
     assert rr.post is not None, "a re-read-only week must get a summary"
     meta = rr.post.metadata
-    assert meta["article_count"] == 2
-    assert meta["new_reads"] == 0 and meta["rereads"] == 2
+    assert meta["article_count"] == 3
+    assert meta["new_reads"] == 0 and meta["rereads"] == 3
+    assert meta["date_precision"] == "read-dates" and meta["proxy_dated_articles"] == 0
     by_title = {x["title"]: x for x in meta["articles"]}
     assert by_title["An Old Favourite"]["reread"] is True
     assert by_title["An Old Favourite"]["first_read"] == "2023-11-25"
     assert by_title["An Old Favourite"]["date_read"] == "2026-12-10"
     assert by_title["Another Classic"]["first_read"] == "2024-02-17"
-    assert rr.hb["outcome"] == "ok" and rr.hb["articles"] == 2
+    assert by_title["Saved Only"]["first_read"] == "2023-10-12"
+    assert rr.hb["outcome"] == "ok" and rr.hb["articles"] == 3
 
 
 def test_new_reads_and_rereads_are_told_apart_and_never_doubled(rr):
@@ -422,10 +430,14 @@ def test_new_reads_and_rereads_are_told_apart_and_never_doubled(rr):
     new = {"title": "Fresh Piece", "url": "https://example.com/fresh",
            "date_archived": "2026-12-13", "word_count": 900,
            "file_path": str(rr.vault / "matter" / "fresh.md")}
-    rc = rr.run([old, new], {
-        # Two Matter items for the same old article, on two days.
+    # A second index copy of the same article (same URL, another file).
+    copy = {**old, "file_path": str(rr.vault / "Archived" / "An Old Favourite 2.md")}
+    rc = rr.run([old, copy, new], {
+        # Two Matter items for the same old article, on two days...
         "itm_a": reread_item(old["file_path"], old["url"], "2026-12-09"),
         "itm_b": reread_item(old["file_path"], old["url"] + "?utm_source=x", "2026-12-11"),
+        # ...and one matched to the copy, latest of all.
+        "itm_d": reread_item(copy["file_path"], old["url"], "2026-12-12"),
         # A re-read event naming the article that is also a new read this week.
         "itm_c": reread_item(new["file_path"], new["url"], "2026-12-13"),
     })
@@ -436,7 +448,7 @@ def test_new_reads_and_rereads_are_told_apart_and_never_doubled(rr):
     fresh = next(x for x in arts if x["title"] == "Fresh Piece")
     assert "reread" not in fresh, "a first read is not marked as a re-read"
     old_row = next(x for x in arts if x["title"] == "An Old Favourite")
-    assert old_row["reread"] is True and old_row["date_read"] == "2026-12-11"
+    assert old_row["reread"] is True and old_row["date_read"] == "2026-12-12"
     assert rr.post.metadata["new_reads"] == 1 and rr.post.metadata["rereads"] == 1
 
 
@@ -522,6 +534,16 @@ def test_an_unmatched_reread_is_counted_and_said(rr):
     assert meta["rereads"] == 1
     assert meta["rereads_unresolved"] == 1
     assert "could not be found" in meta["data_note"]
+
+
+def test_a_stale_path_in_the_manifest_resolves_by_url(rr):
+    # 60 of the 998 real re-read records name a path the index no longer has.
+    a = rr.old_article("An Old Favourite", "https://example.org/old-favourite")
+    rr.run([a], {"itm_1": reread_item(rr.vault / "Archived" / "renamed.md",
+                                       "https://www.example.org/old-favourite/", "2026-12-10")})
+    meta = rr.post.metadata
+    assert meta["rereads"] == 1 and meta["rereads_unresolved"] == 0
+    assert meta["articles"][0]["title"] == "An Old Favourite"
 
 
 @pytest.mark.parametrize("manifest_text", ["{not json", None])
