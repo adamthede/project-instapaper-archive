@@ -327,6 +327,9 @@ a.atitle:hover { color:var(--brand); }
 .row .d { font-size:12px; color:var(--ink-3); }
 .row .t { font-size:14.5px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .row .t .src { color:var(--ink-3); font-size:12px; margin-left:8px; }
+/* Issue #34: a re-read counts as read but is told apart from a first read.
+   "Opened again", not "re-read": Matter's updated_at is the only signal. */
+.row .t .again { display:block; font-size:10px; letter-spacing:.1em; margin-top:3px; }
 .row .t .wbar { display:block; height:3px; border-radius:2px;
   background:var(--amber-dim); margin-top:5px; }
 .row .w { font-size:12.5px; color:var(--ink-2); text-align:right; }
@@ -448,13 +451,20 @@ def render_week(meta, prev_wk=None, next_wk=None, prev_meta=None):
         longest = " longest" if w == max_words and len(arts) > 1 else ""
         d = str(a.get("date_read") or "")[5:].replace("-", "·")
         src = f'<span class="src">{e(a["source"])}</span>' if a.get("source") else ""
+        again = ""
+        if a.get("reread") is True:
+            try:
+                first = dt.date.fromisoformat(str(a.get("first_read"))[:10]).strftime("%b %-d, %Y")
+                again = f'<span class="again label">Opened again · first read {e(first)}</span>'
+            except ValueError:
+                again = '<span class="again label">Opened again</span>'
         url = str(a.get("url") or "")
         # Scheme allowlist: these are third-party scraped URLs, and e()
         # escapes quotes but not a javascript: scheme. A missing URL renders
         # a non-link row, not a dead href="#" (33 real cases in 2025-W47).
         linkable = url.lower().startswith(("http://", "https://"))
         inner = (f'<span class="d num">{d}</span>'
-                 f'<span class="t">{e(str(a.get("title") or "Untitled"))}{src}'
+                 f'<span class="t">{e(str(a.get("title") or "Untitled"))}{src}{again}'
                  f'<span class="wbar" style="width:{pct:.0f}%"></span></span>'
                  f'<span class="w num">{n(w)}</span>')
         if linkable:
@@ -520,6 +530,10 @@ def render_week(meta, prev_wk=None, next_wk=None, prev_meta=None):
                       f'articles carry approximate dates (saved or published, not read)</div>')
     else:
         provenance = ""
+    # The synthesis's own words when its data did not cover the whole week
+    # (stale sync or index, unmatched re-reads), issue #34.
+    if meta.get("data_note"):
+        provenance += f'\n    <div class="provenance label">{e(str(meta["data_note"]))}</div>'
 
     # The index this page belongs to, not the root. `../../` was the weeks
     # index until the cover took the root on 2026-09-08; both links here name
