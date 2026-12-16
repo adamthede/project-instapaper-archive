@@ -407,7 +407,7 @@ def test_reread_rows_are_marked_with_their_first_read(synth_dir):
     rows = [r for r in html_out.split('class="row') if 'class="t"' in r]
     two = next(r for r in rows if ">two<" in r)
     one = next(r for r in rows if "one &lt;script" in r)
-    assert "opened again" in two and "first read nov 25, 2023" in two
+    assert "opened again" in two and "first read nov\u00a025,\u00a02023" in two
     assert "opened again" not in one
 
 

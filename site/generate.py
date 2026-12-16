@@ -329,7 +329,8 @@ a.atitle:hover { color:var(--brand); }
 .row .t .src { color:var(--ink-3); font-size:12px; margin-left:8px; }
 /* Issue #34: a re-read counts as read but is told apart from a first read.
    "Opened again", not "re-read": Matter's updated_at is the only signal. */
-.row .t .again { display:block; font-size:10px; letter-spacing:.1em; margin-top:3px; }
+.row .t .again { display:block; white-space:normal; font-size:10px; letter-spacing:.1em;
+  margin-top:3px; }
 .row .t .wbar { display:block; height:3px; border-radius:2px;
   background:var(--amber-dim); margin-top:5px; }
 .row .w { font-size:12.5px; color:var(--ink-2); text-align:right; }
@@ -454,7 +455,10 @@ def render_week(meta, prev_wk=None, next_wk=None, prev_meta=None):
         again = ""
         if a.get("reread") is True:
             try:
-                first = dt.date.fromisoformat(str(a.get("first_read"))[:10]).strftime("%b %-d, %Y")
+                # Non-breaking inside the date: on a phone the mark wraps
+                # before the date, never through it.
+                first = dt.date.fromisoformat(str(a.get("first_read"))[:10]).strftime(
+                    "%b\u00a0%-d,\u00a0%Y")
                 again = f'<span class="again label">Opened again · first read {e(first)}</span>'
             except ValueError:
                 again = '<span class="again label">Opened again</span>'
