@@ -397,6 +397,16 @@ def test_mixed_provenance_note_renders_count_and_escapes(synth_dir):
     assert "onerror" not in gen.render_week(m)  # coerces to 0, renders nothing
 
 
+def test_data_note_renders_escaped_in_the_header(synth_dir):
+    m = gen.load_weeks(synth_dir)[0]
+    assert "provenance label" not in gen.render_week(m)
+    m["data_note"] = "Matter was last synced Sun Dec 13, 07:30 CST, 12.5 hours before <b>"
+    html_out = gen.render_week(m)
+    header = html_out.split("</header>")[0]
+    assert "12.5 hours before &lt;b&gt;" in header
+    assert "<b>" not in header
+
+
 def test_index_top_chart_is_year_nav_with_anchors(two_year_dir):
     weeks = gen.load_weeks(two_year_dir)
     html_out = gen.render_index(weeks)

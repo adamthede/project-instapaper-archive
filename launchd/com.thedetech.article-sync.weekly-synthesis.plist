@@ -2,12 +2,16 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
   "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!--
-  Weekly reading synthesis - Sundays at 20:00 local.
+  Weekly reading synthesis - Mondays at 09:00 local.
 
   Reads the closing ISO week from the archive index and writes one woven
   digest (prose + stats frontmatter) to <vault>/synthesis/<week>.md via the
   local model (LM Studio/Qwen, fleet flock, pinned id). Settled decisions
-  2026-08-19: vault synthesis/ home, Sunday 20:00, 300-500 words.
+  2026-08-19: vault synthesis/ home, 300-500 words. Moved from Sunday 20:00
+  to Monday 09:00 on 2026-12-16 (Adam, PR #35): Sunday's run read the 07:30
+  sync, so every summary missed Sunday's reading. Monday 09:00 follows the
+  07:30 nightly (done by about 08:00), whose data reaches the week's close.
+  The week page publishes with the next nightly site rebuild (Tuesday 07:30).
 
   Fleet conventions honoured (same as the Matter nightly's plist):
     * ProgramArguments[0] is /opt/homebrew/bin/python3 (the TCC grant holder);
@@ -19,13 +23,23 @@
       fleet shape, written on failure too. Cockpit registration is a separate
       command-center change (hardcoded registry).
 
-  Non-fatal posture: LM Studio down = heartbeat "fail", exit 1, no file
-  written; the next Sunday regenerates the same week only if asked - the
-  default target is always the week just closed, so a missed Sunday is
-  healed by a manual `--week` run.
+  Failure posture: LM Studio down or the Matter manifest unreadable =
+  heartbeat "fail", exit 1, no file written. Data that stops short of the
+  week's end (the sync or index rebuild failed) = heartbeat "fail", exit 1,
+  and the summary says how old its data is; a summary already written from
+  complete data is kept, not replaced. The default target is always the week
+  just closed, so a missed Monday is healed by running
+  scripts/core/weekly_synthesis.py by hand with that week. No double hyphen may appear in
+  this comment: XML forbids it, and the cockpit's plistlib read of the
+  installed copy would fail and fall back to a hardcoded schedule.
 
-  Install:
+  Install (first time):
     cp launchd/com.thedetech.article-sync.weekly-synthesis.plist ~/Library/LaunchAgents/ \
+      && launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.thedetech.article-sync.weekly-synthesis.plist
+
+  Reinstall after a change (already loaded):
+    launchctl bootout gui/$(id -u)/com.thedetech.article-sync.weekly-synthesis; \
+      cp launchd/com.thedetech.article-sync.weekly-synthesis.plist ~/Library/LaunchAgents/ \
       && launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.thedetech.article-sync.weekly-synthesis.plist
 
   Run once by hand:
@@ -58,9 +72,9 @@
     <key>StartCalendarInterval</key>
     <dict>
         <key>Weekday</key>
-        <integer>0</integer>
+        <integer>1</integer>
         <key>Hour</key>
-        <integer>20</integer>
+        <integer>9</integer>
         <key>Minute</key>
         <integer>0</integer>
     </dict>

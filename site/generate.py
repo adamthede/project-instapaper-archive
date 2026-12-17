@@ -520,6 +520,10 @@ def render_week(meta, prev_wk=None, next_wk=None, prev_meta=None):
                       f'articles carry approximate dates (saved or published, not read)</div>')
     else:
         provenance = ""
+    # The synthesis's own words when its data did not reach the week's end
+    # (stale sync or index), issue #34.
+    if meta.get("data_note"):
+        provenance += f'\n    <div class="provenance label">{e(str(meta["data_note"]))}</div>'
 
     # The index this page belongs to, not the root. `../../` was the weeks
     # index until the cover took the root on 2026-09-08; both links here name

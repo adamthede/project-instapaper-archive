@@ -33,8 +33,8 @@ def test_default_week_monday_is_the_week_just_ended():
 
 
 def test_default_week_SUNDAY_is_that_days_own_week():
-    # The 20:00 Sunday job must digest the week ending that evening, not
-    # serve a digest seven days stale (round-1 review blocker 1).
+    # A Sunday run digests the week ending that evening, not one seven days
+    # stale (round-1 review blocker 1). The scheduled run is Monday since PR #35.
     assert ws.default_week(dt.date(2026, 8, 23)) == "2026-W34"
     assert ws.default_week(dt.date(2026, 8, 30)) == "2026-W35"
 
@@ -159,20 +159,6 @@ def test_synthesize_uses_prose_temperature(monkeypatch):
     monkeypatch.setattr(ws, "_locked_completion", fake)
     ws.synthesize("p")
     assert seen == {"t": 0.7, "m": 1200}
-
-
-def test_week_rereads_counts_only_recorded_in_window(tmp_path):
-    manifest = {"items": {
-        "in": {"reread_date": "2026-08-12", "reread_recorded": True},
-        "out": {"reread_date": "2026-08-01", "reread_recorded": True},
-        "unrecorded": {"reread_date": "2026-08-13", "reread_recorded": False},
-    }}
-    (tmp_path / ".matter_manifest.json").write_text(json.dumps(manifest))
-    assert ws.week_rereads(tmp_path, dt.date(2026, 8, 10), dt.date(2026, 8, 16)) == 1
-
-
-def test_week_rereads_missing_manifest_is_zero(tmp_path):
-    assert ws.week_rereads(tmp_path, dt.date(2026, 8, 10), dt.date(2026, 8, 16)) == 0
 
 
 # ---- end-to-end with a fake model ------------------------------------------
@@ -333,3 +319,182 @@ def test_legacy_source_is_proxy_even_with_an_archive_date(fake_run, monkeypatch,
                            str(tmp_path / "syn"), "--no-heartbeat"])
     text = (tmp_path / "syn" / "2026-W33.md").read_text()
     assert "date_precision: publication-proxy" in text
+
+
+# ---- data freshness (issue #34, rescoped on PR #35) -------------------------
+#
+# The summary says how fresh its data is. `data_as_of` is the Matter
+# manifest's watermark (the start of the last sync that finished with no
+# errors), or the last good index rebuild when that is older. Matter dates are
+# UTC days, so a week is complete once the data reaches the next Monday 00:00
+# UTC. Data that stops short of that is a failed input: the run says so, exits
+# non-zero and never replaces a summary written from complete data.
+
+import frontmatter  # noqa: E402
+
+SUNDAY_2000_CST = dt.datetime(2026, 12, 14, 2, 0, tzinfo=dt.timezone.utc)
+MONDAY_0900_CST = dt.datetime(2026, 12, 14, 15, 0, tzinfo=dt.timezone.utc)
+WEDNESDAY_AFTER = dt.datetime(2026, 12, 16, 19, 0, tzinfo=dt.timezone.utc)
+FRESH_READ = {"title": "A Field Guide to Small Repairs", "url": "https://example.blog/small-repairs",
+              "date_archived": "2026-12-09", "word_count": 2705}
+
+
+@pytest.fixture
+def fr(tmp_path, monkeypatch):
+    """An index, a vault manifest and an index status file; runs main()."""
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    idx = tmp_path / "archive_index.parquet"
+    calls = []
+
+    def fake_synth(prompt):
+        calls.append(prompt)
+        return "A woven digest."
+
+    monkeypatch.setattr(ws, "INDEX_PATH", idx)
+    monkeypatch.setattr(ws, "HEARTBEAT", tmp_path / "hb.json")
+    monkeypatch.setattr(ws, "synthesize", fake_synth)
+    monkeypatch.setenv("INSTAPAPER_VAULT_PATH", str(vault))
+
+    class R:
+        pass
+    r = R()
+    r.vault, r.out_dir, r.idx, r.tmp, r.calls = vault, vault / "synthesis", idx, tmp_path, calls
+
+    def run(rows=(FRESH_READ,), week="2026-W50", now=MONDAY_0900_CST,
+            watermark="2026-12-14T13:30:06Z", status=None, extra=()):
+        make_df(list(rows)).to_parquet(idx)
+        manifest = {"items": {}}
+        if watermark is not None:
+            manifest["watermark"] = watermark
+        (vault / ".matter_manifest.json").write_text(json.dumps(manifest))
+        if status is not None:
+            (tmp_path / "archive_index.status.json").write_text(json.dumps(status))
+        monkeypatch.setattr(ws, "_utcnow", lambda: now)
+        rc = run_main(monkeypatch, ["--week", week, *extra])
+        out = r.out_dir / f"{week}.md"
+        r.post = frontmatter.load(out) if out.exists() else None
+        hb = tmp_path / "hb.json"
+        r.hb = json.loads(hb.read_text()) if hb.exists() else None
+        return rc
+
+    r.run = run
+    return r
+
+
+def test_the_monday_run_after_the_sync_is_complete_and_says_nothing(fr):
+    rc = fr.run()
+    assert rc == 0
+    meta = fr.post.metadata
+    assert meta["data_complete"] is True
+    assert meta["data_as_of"] == "2026-12-14T13:30:06Z"
+    assert "data_note" not in meta
+    assert fr.hb["outcome"] == "ok" and fr.hb["data_complete"] is True
+
+
+def test_stale_data_is_said_with_its_age_and_the_run_fails(fr, capsys):
+    """Scenario: an article finished Sunday afternoon, after the 07:30 sync."""
+    rc = fr.run(now=SUNDAY_2000_CST, watermark="2026-12-13T13:30:00Z")
+    assert rc == 1, "data short of the week's end is a failed input"
+    meta = fr.post.metadata
+    assert meta["data_complete"] is False
+    assert meta["data_as_of"] == "2026-12-13T13:30:00Z"
+    assert "Matter was last synced" in meta["data_note"] and "12.5 hours" in meta["data_note"]
+    assert fr.hb["outcome"] == "fail" and "12.5 hours" in fr.hb["error"]
+    assert fr.hb["data_complete"] is False and fr.hb["data_age_hours"] == 12.5
+    assert "12.5 hours" in capsys.readouterr().out
+
+
+def test_a_failed_index_rebuild_makes_the_data_as_old_as_the_last_good_one(fr):
+    rc = fr.run(now=WEDNESDAY_AFTER, watermark="2026-12-16T13:30:06Z", status={
+        "last_success": {"at": "2026-12-11T13:35:00Z"},
+        "last_failure": {"at": "2026-12-15T13:40:00Z", "since": "2026-12-12T13:40:00Z",
+                         "reason": "timed out", "attempts": 4},
+    })
+    assert rc == 1
+    meta = fr.post.metadata
+    assert meta["data_as_of"] == "2026-12-11T13:35:00Z"
+    assert meta["data_age_hours"] == 125.4  # 125.42, to one decimal
+    assert meta["data_note"].startswith("The archive index was last rebuilt Fri Dec 11")
+    assert "(rebuilds have failed since)" in meta["data_note"]
+
+
+def test_an_unknown_last_sync_is_said_and_fails(fr):
+    rc = fr.run(watermark=None)
+    assert rc == 1
+    meta = fr.post.metadata
+    assert meta["data_as_of"] is None and meta["data_complete"] is False
+    assert "When Matter was last synced is unknown" in meta["data_note"]
+
+
+def test_a_truly_empty_week_is_ok_and_the_heartbeat_says_so(fr, capsys):
+    """Scenario: no reads, on data that covers the week."""
+    rc = fr.run(rows=[{**FRESH_READ, "date_archived": "2026-11-20"}])
+    assert rc == 0
+    assert fr.post is None
+    assert "no articles read" in capsys.readouterr().out
+    assert fr.hb["outcome"] == "ok" and fr.hb["articles"] == 0
+    assert fr.hb["data_complete"] is True
+
+
+def test_an_empty_week_on_stale_data_is_not_called_empty(fr):
+    # W50 as it happened: zero new reads in an index 12.5 hours old.
+    rc = fr.run(rows=[{**FRESH_READ, "date_archived": "2026-11-20"}],
+                now=SUNDAY_2000_CST, watermark="2026-12-13T13:30:00Z")
+    assert rc == 1
+    assert fr.post is None
+    assert fr.hb["outcome"] == "fail" and "12.5 hours" in fr.hb["error"]
+
+
+def test_a_model_failure_heartbeat_still_carries_freshness(fr, monkeypatch):
+    def boom(prompt):
+        raise RuntimeError("LM Studio unreachable")
+    monkeypatch.setattr(ws, "synthesize", boom)
+    assert fr.run() == 1
+    assert fr.hb["outcome"] == "fail" and fr.hb["data_as_of"] == "2026-12-14T13:30:06Z"
+
+
+def test_a_complete_summary_is_kept_when_the_new_data_is_stale(fr):
+    fr.out_dir.mkdir()
+    good = fr.out_dir / "2026-W50.md"
+    good.write_text("---\nweek: 2026-W50\ndata_complete: true\narticle_count: 1\n---\n\nGood.\n")
+    before = good.read_text()
+    rc = fr.run(now=SUNDAY_2000_CST, watermark="2026-12-13T13:30:00Z")
+    assert rc == 1
+    assert good.read_text() == before, "the summary written from complete data stays"
+    assert fr.calls == [], "no model call for a summary that will not be written"
+    assert fr.hb["outcome"] == "fail"
+
+
+def test_catch_up_run_by_hand_writes_the_week(fr):
+    """Scenario: catch-up. Run for 2026-W50 on the Wednesday after."""
+    rc = fr.run(week="2026-W50", now=WEDNESDAY_AFTER, watermark="2026-12-16T13:30:06Z")
+    assert rc == 0
+    assert fr.post.metadata["week"] == "2026-W50"
+    assert fr.post.metadata["article_count"] == 1
+
+
+def test_rereads_are_not_counted_or_recorded(fr):
+    # Matter's touches on finished articles are not reading (issues #34, #36):
+    # no re-read stat, no re-read rows.
+    rc = fr.run()
+    assert rc == 0
+    meta = fr.post.metadata
+    assert "rereads_recorded" not in meta
+    assert meta["article_count"] == 1
+
+
+@pytest.mark.parametrize("manifest_text", ["{not json", None])
+def test_an_unreadable_manifest_fails_visibly_and_writes_nothing(fr, monkeypatch, manifest_text):
+    # The manifest sits on the vault beside synthesis/: missing means an
+    # unmounted vault or a broken sync, and freshness cannot be established.
+    make_df([FRESH_READ]).to_parquet(fr.idx)
+    if manifest_text is not None:
+        (fr.vault / ".matter_manifest.json").write_text(manifest_text)
+    with pytest.raises(SystemExit) as exc:
+        run_main(monkeypatch, ["--week", "2026-W50"])
+    assert exc.value.code not in (0, None)
+    assert not (fr.out_dir / "2026-W50.md").exists()
+    hb = json.loads((fr.tmp / "hb.json").read_text())
+    assert hb["outcome"] == "fail" and "manifest" in hb["error"]
+    assert "freshness" in hb["error"] and "re-read" not in hb["error"].lower()

@@ -8,18 +8,28 @@ pieces, one thread-of-the-week. Output is one markdown file per week in the
 vault's synthesis/ subdir - stats in frontmatter so the future week pages
 (Phase 2+ of the plan) render without recomputing, prose as the body.
 
-Settled decisions (2026-08-19): vault synthesis/ home, Sunday 20:00 cadence,
-300-500 woven words, reading.adamthede.com later.
+Settled decisions (2026-08-19): vault synthesis/ home, 300-500 woven words,
+reading.adamthede.com later. Cadence: Monday 09:00, after the 07:30 Matter
+sync, so the week just closed is read from data that covers it (Adam,
+2026-12-16, PR #35; it was Sunday 20:00, which read a 07:30 index).
+
+Freshness: every summary records `data_as_of`, the moment its data is
+current to, and says plainly when that stops short of the week's end. Matter
+dates are UTC days, so the week runs Monday 00:00 to Monday 00:00 UTC - for
+a reader in US Central, Sunday 18:00 to Sunday 18:00 (19:00 in summer), and
+Sunday-evening reading lands in the next week. Data short of the week's end
+is a failed input: the run exits 1 and never replaces a summary written
+from complete data.
 
 Run under the repo venv (pandas):
 
     .venv/bin/python scripts/core/weekly_synthesis.py [--week 2026-W33]
                                                       [--dry-run] [--out-dir D]
 
-Default week: on Sundays (the scheduled run's day) the week ending that
-evening; any other day, the last fully closed week. Regeneration overwrites -
-the file is a projection of the index plus one model call, never the record
-of anything unrecoverable.
+Default week: on a Sunday the week ending that evening; any other day (the
+scheduled Monday run included), the last fully closed week. Regeneration
+overwrites - the file is a projection of the index plus one model call,
+never the record of anything unrecoverable.
 """
 import argparse
 import re
@@ -32,20 +42,26 @@ from pathlib import Path
 import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+# scripts/, for the stdlib-only `matter` package (index status).
+sys.path.insert(1, str(Path(__file__).resolve().parents[1]))
 from enrich_archive_local import PINNED_MODEL, _locked_completion  # noqa: E402
 from enrich_archive_gemini import INDEX_PATH  # noqa: E402
+from matter import index_status  # noqa: E402
 
 HEARTBEAT = Path.home() / "Library" / "Logs" / "MatterSync" / "weekly-synthesis-heartbeat.json"
+MANIFEST_NAME = ".matter_manifest.json"
 TOP_N = 5
 MAX_HIGHLIGHT_CHARS = 4000
 
 
+def _utcnow():
+    return dt.datetime.now(dt.timezone.utc)
+
+
 def default_week(today=None):
-    """The week the scheduled run should digest. On a Sunday (the 20:00 job's
-    own day) that is TODAY's ISO week - it closes at midnight and the reading
-    day is effectively over; anything read after 20:00 is healed by a manual
-    --week regeneration and is approximate anyway (Matter archive dates are
-    day-granular UTC). On any other day: the last fully closed week."""
+    """The week a run with no --week digests. On a Sunday, TODAY's ISO week
+    (a manual run; the data will say it is incomplete). On any other day,
+    the scheduled Monday run included: the last fully closed week."""
     today = today or dt.date.today()
     if today.weekday() == 6:
         y, w, _ = today.isocalendar()
@@ -113,19 +129,74 @@ def top_values(series_of_lists, n=TOP_N):
     return [{"name": v, "count": c} for v, c in ranked[:n] if c >= 2]
 
 
-def week_rereads(vault, start, end):
-    """Re-reads recorded in the window, from the sync manifest. Zero on any
-    trouble - this is a nice-to-have stat, never a reason to fail the run."""
+def load_manifest(vault):
+    """The Matter sync's manifest, whose watermark says how fresh the data is.
+    It sits on the vault beside synthesis/, so missing or unreadable means an
+    unmounted vault or a broken sync: fail the run rather than guess."""
+    path = Path(vault) / MANIFEST_NAME
     try:
-        manifest = json.loads((Path(vault) / ".matter_manifest.json").read_text())
-        n = 0
-        for item in manifest.get("items", {}).values():
-            d = item.get("reread_date")
-            if d and item.get("reread_recorded") and start.isoformat() <= d <= end.isoformat():
-                n += 1
-        return n
-    except Exception:
-        return 0
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("not a JSON object")
+    except (OSError, ValueError) as e:
+        # Reason first: the heartbeat keeps only the first 300 characters.
+        sys.exit(f"Matter manifest unreadable, so data freshness cannot be established "
+                 f"and no summary was written: {path}: {e}")
+    return data
+
+
+def _parse_utc(raw):
+    try:
+        moment = dt.datetime.fromisoformat(str(raw).replace("Z", "+00:00")) if raw else None
+    except ValueError:
+        return None
+    if moment is not None and moment.tzinfo is None:
+        moment = moment.replace(tzinfo=dt.timezone.utc)
+    return moment
+
+
+def data_as_of(manifest, index_path):
+    """(moment, source) the week's data is current to, (None, None) if unknown.
+
+    `matter`: the manifest watermark, the start of the last sync that finished
+    with no errors - it never claims more than that sync saw.
+    `index`: the index rebuild has failed since; its last good rebuild is
+    older and wins."""
+    wm = _parse_utc(manifest.get("watermark"))
+    stale = index_status.staleness(index_path)
+    if stale and stale.last_rebuilt and (wm is None or stale.last_rebuilt < wm):
+        return stale.last_rebuilt, "index"
+    return wm, ("matter" if wm else None)
+
+
+def freshness_fields(as_of, source, now, end):
+    """Frontmatter/heartbeat fields saying how complete the week's data is,
+    and the plain-words note when it is not. Complete means the data reaches
+    the next Monday 00:00 UTC (Matter dates are UTC days)."""
+    closes = dt.datetime.combine(end + dt.timedelta(days=1), dt.time(0), tzinfo=dt.timezone.utc)
+    fields = {"data_as_of": None, "data_age_hours": None,
+              "data_complete": bool(as_of and as_of >= closes)}
+    if as_of is None:
+        fields["data_note"] = ("When Matter was last synced is unknown, so reading late in "
+                               "the week may be missing.")
+        return fields
+    fields["data_as_of"] = as_of.astimezone(dt.timezone.utc).isoformat().replace("+00:00", "Z")
+    fields["data_age_hours"] = round((now - as_of).total_seconds() / 3600, 1)
+    if not fields["data_complete"]:
+        when = as_of.astimezone().strftime("%a %b %-d, %H:%M %Z").strip()
+        what = (f"The archive index was last rebuilt {when} (rebuilds have failed since)"
+                if source == "index" else f"Matter was last synced {when}")
+        fields["data_note"] = (f"{what}, {fields['data_age_hours']} hours before this summary: "
+                               "anything read after that is not counted here.")
+    return fields
+
+
+def _written_from_complete_data(path):
+    try:
+        import frontmatter
+        return frontmatter.load(path).metadata.get("data_complete") is True
+    except Exception:  # noqa: BLE001 - missing or unparseable: nothing to keep
+        return False
 
 
 def source_host(url):
@@ -231,13 +302,13 @@ def prev_week_stats(out_dir, week):
         return None
 
 
-def write_heartbeat(outcome, week, article_count, error=None):
+def write_heartbeat(outcome, week, article_count, error=None, **extra):
     try:
         HEARTBEAT.parent.mkdir(parents=True, exist_ok=True)
         now = dt.datetime.now(dt.timezone.utc).isoformat().replace("+00:00", "Z")
         HEARTBEAT.write_text(json.dumps({
             "started_at": now, "finished_at": now, "outcome": outcome,
-            "week": week, "articles": article_count, "error": error,
+            "week": week, "articles": article_count, "error": error, **extra,
         }, indent=2))
     except OSError:
         pass
@@ -245,7 +316,7 @@ def write_heartbeat(outcome, week, article_count, error=None):
 
 def _parse_args():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--week", help="ISO week like 2026-W33 (default: Sunday = the week ending today, else last closed week)")
+    ap.add_argument("--week", help="ISO week like 2026-W33 (default: the last closed week; on a Sunday, the week ending today)")
     ap.add_argument("--dry-run", action="store_true", help="Print, write nothing.")
     ap.add_argument("--out-dir", help="Override output dir (default: <vault>/synthesis).")
     ap.add_argument("--no-heartbeat", action="store_true")
@@ -265,11 +336,31 @@ def _run(args):
 
     df = pd.read_parquet(INDEX_PATH)
     rows = select_week(df, week)
+    # How fresh is the data? Short of the week's end is a failed input: say
+    # so, exit 1, and never replace a summary written from complete data.
+    fresh = {}
+    if vault:
+        as_of, source = data_as_of(load_manifest(vault), INDEX_PATH)
+        fresh = freshness_fields(as_of, source, _utcnow(), end)
+    else:
+        print("INSTAPAPER_VAULT_PATH is not set: data freshness not checked.", file=sys.stderr)
+    stale = bool(fresh) and not fresh["data_complete"]
+    beat = {k: fresh[k] for k in ("data_as_of", "data_age_hours", "data_complete") if k in fresh}
+    outcome, error, rc = ("fail", fresh.get("data_note"), 1) if stale else ("ok", None, 0)
+    if stale:
+        print(f"{week}: {fresh['data_note']}")
     if rows.empty:
         print(f"{week}: no articles read this week - nothing to synthesize.")
         if not args.no_heartbeat and not args.dry_run:
-            write_heartbeat("ok", week, 0)
-        return 0
+            write_heartbeat(outcome, week, 0, error=error, **beat)
+        return rc
+
+    out = out_dir / f"{week}.md"
+    if stale and _written_from_complete_data(out):
+        print(f"{week}: kept {out}, written from complete data; not replacing it.")
+        if not args.no_heartbeat and not args.dry_run:
+            write_heartbeat(outcome, week, len(rows), error=error, **beat)
+        return rc
 
     words = int(rows["word_count"].fillna(0).sum())
     # Date provenance (audit footnote): legacy-era rows have no archive
@@ -294,9 +385,9 @@ def _run(args):
         "top_topics": top_values(rows["topics"]),
         "top_people": top_values(rows["people"]),
         "top_orgs": top_values(rows["orgs"]),
-        "rereads_recorded": week_rereads(vault, start, end) if vault else 0,
         "date_precision": precision,
         "proxy_dated_articles": proxy,
+        **fresh,
         "sources": top_sources(rows),
         "articles": [
             {"title": str(r["title"]), "url": "" if pd.isna(r.get("url")) else str(r.get("url")),
@@ -314,24 +405,23 @@ def _run(args):
     except Exception as e:
         print(f"Synthesis failed: {e}", file=sys.stderr)
         if not args.no_heartbeat and not args.dry_run:
-            write_heartbeat("fail", week, len(rows), error=str(e)[:300])
+            write_heartbeat("fail", week, len(rows), error=str(e)[:300], **beat)
         return 1
 
     import yaml
     doc = f"---\n{yaml.safe_dump(stats, sort_keys=False, allow_unicode=True)}---\n\n{prose.strip()}\n"
     if args.dry_run:
         print(doc)
-        return 0
+        return rc
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    out = out_dir / f"{week}.md"
     tmp = out_dir / f".{week}.md.tmp"
     tmp.write_text(doc, encoding="utf-8")
     tmp.replace(out)
     print(f"Wrote {out} ({len(rows)} articles, {words} words read).")
     if not args.no_heartbeat:
-        write_heartbeat("ok", week, len(rows))
-    return 0
+        write_heartbeat(outcome, week, len(rows), error=error, **beat)
+    return rc
 
 
 def main():
