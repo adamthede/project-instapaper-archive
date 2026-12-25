@@ -238,7 +238,7 @@ on finished articles nobody opened, every night
 ([#36](https://github.com/adamthede/project-instapaper-archive/issues/36)), so a
 new `updated_at` is not a reason to open the file. The manifest records each
 match's reading progress, and a matched file is opened only on first sight or
-when progress has moved by a point or more since the last run. A night with no
+when progress has moved forward by a point or more since the last run. A night with no
 reading is a dictionary lookup. `already-recorded` in the manifest means a
 second reading signal landed on a day already recorded; `already-in-file` means
 the file had to be opened to find that out.
@@ -392,8 +392,10 @@ match, in every case:
 |---|---|
 | Match, Matter status `archive`, first sight (a re-read) | No second file. `matter_reread_at` (a sorted list of dates) and `matter_reread_count` are **added** to the existing file. |
 | Match, seen before, `updated_at` moved but reading progress did not (a background touch, [#36](https://github.com/adamthede/project-instapaper-archive/issues/36)) | Nothing written, file not opened. The night's progress is recorded in the manifest. |
-| Match, seen before, reading progress moved by a point or more | A re-read, dated that night's `updated_at`. Under a point is noise: Matter's touches nudge it without anyone reading. |
-| Match, seen before, manifest record has no progress (written before #36) | Nothing written. That night's progress becomes the baseline. |
+| Match, seen before, reading progress moved forward by a point or more | A re-read, dated that night's `updated_at` (a UTC day). Under a point is noise: Matter's touches nudge it without anyone reading. |
+| Match, seen before, reading progress went down (a restart) | Nothing written. The reading that follows moves progress forward and counts then. |
+| Match, seen before, Matter sends no progress that night | Nothing written. The last known progress stays the baseline. |
+| Match, seen before, manifest record has no progress (written before #36) | Nothing written, so a real read on that one night is lost. That night's progress becomes the baseline. |
 | Match, Matter status `queue` | No second file, nothing written. Sitting unread in a second app is not a reading event. |
 | Exact raw-URL match | Treated identically to a normalized match - the distinction only matters for measuring, not behaviour. |
 | Drifted URL match (`http`/`https`, `www.`, trailing slash, `utm_*`) | Treated as a match. Ambiguous parameters like `ref` and `source` are *not* stripped, so those stay distinct. |
@@ -442,6 +444,11 @@ sync's own, and stamping it on an Instapaper-era article would eventually invite
 the sync to take ownership of it. Recording is idempotent - the same date is
 stored once however often it is seen. `--no-record-rereads` turns the annotation
 off and leaves only the count.
+
+The threshold and the forward-only rule are two settings at the top of the
+re-read code in `scripts/matter/sync.py` (`REREAD_MIN_PROGRESS_MOVE`,
+`REREAD_COUNTS_BACKWARD_MOVES`). One re-read spread over two nights moves
+progress forward twice, so it records two dates.
 
 **Dates written before #36 are mostly Matter's touches, not reading.** Until
 that fix, every new `updated_at` day on an archived match was recorded as a

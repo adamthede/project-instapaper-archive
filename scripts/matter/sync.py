@@ -608,12 +608,20 @@ def _record_reread(config, location: str, read_date: str, item_url) -> str:
     return "recorded"
 
 
-# How far reading progress has to move between two nights to count as reading.
-# Matter's background touches can nudge it without anyone opening the article:
-# in 94 nightly queue snapshots (17 Sep to 25 Dec 2026), 1,382 touches left
-# progress exactly where it was, 10 moved it by under a point (six of those by
-# less than 0.0001), and 99 moved it by a point or more.
+# Two settings that define what counts as reading an article the archive
+# already holds (issue #36). Both are open questions for Adam on PR #37; each
+# answer is a one-line change here.
+#
+# How far reading progress has to move between two nights. Matter's background
+# touches can nudge it without anyone opening the article. Measured on QUEUED
+# items, since no ledger of archived items' progress exists: in 94 nightly queue
+# snapshots (17 Sep to 25 Dec 2026), at the four decimal places the sync stores,
+# 1,388 touches left progress where it was, 4 moved it by under a point, and 99
+# by a point or more. 0.0001 would mean "any change the sync can see".
 REREAD_MIN_PROGRESS_MOVE = 0.01
+# Whether progress going DOWN counts. Off: a restart (1.0 back to 0.1) is not a
+# read in itself; the reading that follows moves progress forward and counts.
+REREAD_COUNTS_BACKWARD_MOVES = False
 
 
 def _progress(item) -> float | None:
@@ -633,8 +641,9 @@ def _shows_reading(item, previous: dict, progress: float | None) -> bool:
 
     After that, `updated_at` moving is no evidence at all: Matter moves it on
     finished articles nobody opened, every night (issue #36). Reading progress
-    moving is. A record from before #36 has no progress to compare with, so the
-    first night after it starts a baseline instead of counting a read.
+    moving forward is (see the two settings above). A record from before #36
+    has no progress to compare with, so the first night after it starts a
+    baseline instead of counting a read.
     """
     if item.get("status") != "archive":
         return False
@@ -643,7 +652,10 @@ def _shows_reading(item, previous: dict, progress: float | None) -> bool:
     before = previous.get("progress")
     if before is None or progress is None:
         return False
-    return round(abs(progress - before), 4) >= REREAD_MIN_PROGRESS_MOVE
+    moved = round(progress - before, 4)
+    if REREAD_COUNTS_BACKWARD_MOVES:
+        moved = abs(moved)
+    return moved >= REREAD_MIN_PROGRESS_MOVE
 
 
 def _sync_one(item, config, state, url_index, client, owned_paths, orphans, result,
@@ -738,8 +750,10 @@ def _sync_one(item, config, state, url_index, client, owned_paths, orphans, resu
                     duplicate_of=duplicate_of,
                     url=item.get("url"),
                     updated_at=updated_at,
-                    # Tonight's progress is what tomorrow's is compared with.
-                    progress=progress,
+                    # Tonight's progress is what tomorrow's is compared with. A
+                    # night with none keeps the last known value, or the next
+                    # real read would have nothing to compare with.
+                    progress=progress if progress is not None else previous.get("progress"),
                     checked_at=to_iso(utcnow()),
                     **reread_fields,
                 )
