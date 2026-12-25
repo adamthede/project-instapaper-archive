@@ -51,6 +51,7 @@ _IMPORTS_STARTED = time.monotonic()
 
 import argparse  # noqa: E402
 import hashlib  # noqa: E402
+import html  # noqa: E402
 import importlib.metadata  # noqa: E402
 import inspect  # noqa: E402
 import json  # noqa: E402
@@ -445,6 +446,18 @@ def _write_index(df, index_path):
         raise
 
 
+def unescape_titles(df):
+    """Turn HTML entities left in titles back into text (issue #23).
+
+    Some exporters stored titles as HTML, so "that&#8217;s" reached the site
+    literally. Once, not until nothing changes: "&amp;#8217;" is somebody
+    writing about the entity. Done here rather than in parse_article so the
+    per-file cache stays valid; changing parse_article forces a full walk.
+    """
+    df["title"] = df["title"].map(lambda t: html.unescape(t) if isinstance(t, str) else t)
+    return df
+
+
 def _norm_title_key(t):
     import re as _re
     return _re.sub(r"[^a-z0-9]+", " ", str(t or "").lower()).strip()
@@ -642,6 +655,8 @@ def build_index(full=False):
     df["date_saved"] = pd.to_datetime(df["date_saved"])
     df["date_archived"] = pd.to_datetime(df["date_archived"])
 
+    # Before dedupe, which matches Matter and Instapaper copies by title.
+    df = unescape_titles(df)
     df = dedupe_articles(df)
 
     # Fabricated entity clusters, killed at the source. Scrubbed AFTER dedupe
