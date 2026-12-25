@@ -28,8 +28,9 @@ ENTITY_HYGIENE = REPO_ROOT / "scripts" / "core" / "entity_hygiene.py"
 # fails at import rather than at the taxonomy step.
 TAXONOMY_MOD = REPO_ROOT / "scripts" / "core" / "taxonomy.py"
 DASHBOARD_APP = REPO_ROOT / "dashboard" / "app.py"
-# build_index records each build in the index's status file (issue #32), via
-# the stdlib-only matter package that the nightly and the site also read.
+# build_index records each build in the index's status file (issue #32), and
+# takes NON_ARTICLE_DIRS from vaultindex (issue #16), via the stdlib-only
+# matter package that the nightly and the site also read.
 MATTER_PKG = REPO_ROOT / "scripts" / "matter"
 
 
@@ -48,7 +49,7 @@ def _repo_skeleton(repo):
     # repo is a real repo skeleton, so it needs the sibling too.
     shutil.copy(ENTITY_HYGIENE, repo / "scripts" / "core" / "entity_hygiene.py")
     shutil.copy(TAXONOMY_MOD, repo / "scripts" / "core" / "taxonomy.py")
-    for name in ("__init__.py", "index_status.py"):
+    for name in ("__init__.py", "index_status.py", "vaultindex.py", "normalize.py"):
         shutil.copy(MATTER_PKG / name, repo / "scripts" / "matter" / name)
     shutil.copy(DASHBOARD_APP, repo / "dashboard" / "app.py")
 
