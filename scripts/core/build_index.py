@@ -76,6 +76,9 @@ import taxonomy  # noqa: E402
 # library only and import-safe anywhere; this module is the heavy side.
 sys.path.insert(1, str(Path(__file__).resolve().parents[1]))
 from matter import index_status  # noqa: E402
+# Vault subdirectories this pipeline WRITES to, which must never be read back
+# in as articles. Owned by vaultindex for the same reason (issue #16).
+from matter.vaultindex import NON_ARTICLE_DIRS  # noqa: E402
 
 # Load environment variables from .env if present
 load_dotenv()
@@ -98,10 +101,6 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 DATA_DIR = REPO_ROOT / "data"
 INDEX_PATH = DATA_DIR / "archive_index.parquet"
 TAXONOMY_PATH = DATA_DIR / "taxonomy" / "v1.yaml"
-
-# Vault subdirectories this pipeline WRITES to, which must never be read back
-# in as articles. Keep in sync with the same-named set in matter/vaultindex.py.
-NON_ARTICLE_DIRS = {"synthesis"}
 
 def parse_article(file_path):
     """

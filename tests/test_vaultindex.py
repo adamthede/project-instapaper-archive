@@ -497,3 +497,32 @@ def test_the_two_non_article_dir_sets_have_not_drifted():
     from matter.vaultindex import NON_ARTICLE_DIRS
 
     assert build_index.NON_ARTICLE_DIRS == NON_ARTICLE_DIRS
+
+
+def test_build_index_imports_the_set_rather_than_restating_it():
+    """Issue #16: one home for the constant. Mutation: put the literal back in
+    build_index.py and this fails, while the drift test above still passes."""
+    sys.path.insert(0, str(REPO_ROOT / "scripts" / "core"))
+    import build_index
+
+    from matter import vaultindex
+
+    assert build_index.NON_ARTICLE_DIRS is vaultindex.NON_ARTICLE_DIRS
+
+
+def test_vaultindex_imports_nothing_outside_the_standard_library():
+    """The launchd interpreter has no pandas, frontmatter, textstat or dotenv,
+    so the light side must stay light (issue #16). Run in a fresh interpreter
+    with site-packages switched off, as close to the bare nightly as a test
+    gets. Mutation: import build_index (or pandas) from vaultindex and this
+    fails."""
+    import subprocess
+
+    probe = (
+        "import sys; sys.path.insert(0, sys.argv[1]); "
+        "import matter.vaultindex; "
+        "assert 'pandas' not in sys.modules and 'build_index' not in sys.modules"
+    )
+    done = subprocess.run([sys.executable, "-I", "-S", "-c", probe, str(REPO_ROOT / "scripts")],
+                          capture_output=True, text=True, timeout=60)
+    assert done.returncode == 0, done.stderr
