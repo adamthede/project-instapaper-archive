@@ -608,6 +608,44 @@ def _record_reread(config, location: str, read_date: str, item_url) -> str:
     return "recorded"
 
 
+# How far reading progress has to move between two nights to count as reading.
+# Matter's background touches can nudge it without anyone opening the article:
+# in 94 nightly queue snapshots (17 Sep to 25 Dec 2026), 1,382 touches left
+# progress exactly where it was, 10 moved it by under a point (six of those by
+# less than 0.0001), and 99 moved it by a point or more.
+REREAD_MIN_PROGRESS_MOVE = 0.01
+
+
+def _progress(item) -> float | None:
+    """Reading progress at the precision the sync records it (see mapping)."""
+    value = item.get("reading_progress")
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return round(float(value), 4)
+
+
+def _shows_reading(item, previous: dict, progress: float | None) -> bool:
+    """Whether Matter shows an article the archive already holds being read.
+
+    Only an archived item is a read; a queued one is the same article sitting
+    unread in a second app. The first time the sync sees an archived match, that
+    is Matter holding it as read (docs/MATTER_SYNC.md, "Duplicate handling").
+
+    After that, `updated_at` moving is no evidence at all: Matter moves it on
+    finished articles nobody opened, every night (issue #36). Reading progress
+    moving is. A record from before #36 has no progress to compare with, so the
+    first night after it starts a baseline instead of counting a read.
+    """
+    if item.get("status") != "archive":
+        return False
+    if not previous:
+        return True
+    before = previous.get("progress")
+    if before is None or progress is None:
+        return False
+    return round(abs(progress - before), 4) >= REREAD_MIN_PROGRESS_MOVE
+
+
 def _sync_one(item, config, state, url_index, client, owned_paths, orphans, result,
               steady_state: bool = False) -> str:
     matter_id = item.get("id")
@@ -652,8 +690,8 @@ def _sync_one(item, config, state, url_index, client, owned_paths, orphans, resu
                 } | previous
 
     # 3. The archive already has this article, from the Instapaper or legacy
-    #    era. Never a second file. If Matter says it was READ again, that is a
-    #    genuine reading event and gets recorded on the existing file -- as an
+    #    era. Never a second file. If Matter shows it being READ again, that is
+    #    a reading event and gets recorded on the existing file -- as an
     #    addition, never as a revision of the original read date.
     if not recorded_path:
         duplicate_of = url_index.lookup(item.get("url"))
@@ -664,10 +702,9 @@ def _sync_one(item, config, state, url_index, client, owned_paths, orphans, resu
                     "title": item.get("title"), "url": item.get("url"), "existing": duplicate_of,
                 })
 
+            progress = _progress(item)
             reread_date = None
-            if item.get("status") == "archive":
-                # Only an archived item is a read. A queued one is just the same
-                # article sitting unread in a second app.
+            if _shows_reading(item, previous, progress):
                 reread_date = mapping._date_string(updated_at)
                 # Counted even on a dry run, and even when annotation is off:
                 # this is the number that answers "how much re-reading is in
@@ -675,20 +712,24 @@ def _sync_one(item, config, state, url_index, client, owned_paths, orphans, resu
                 # very thing it is being run to find out.
                 result.reread_candidates += 1
 
-            reread_status = None
+            # A night with no reading leaves the re-read fields as they were,
+            # so the last refusal reason stays diagnosable.
+            reread_fields = {}
             recorded = False
-            # Already annotated with this exact date on an earlier run. Skipping
-            # here is what keeps a nightly --full from opening ~998 files on an
-            # external drive to discover there is nothing to add.
-            already = (previous.get("reread_date") == reread_date
-                       and previous.get("reread_recorded"))
-            if already:
-                reread_status = "already-recorded"
-            elif reread_date and config.annotate_rereads and not config.dry_run:
-                reread_status = _record_reread(config, duplicate_of, reread_date, item.get("url"))
-                recorded = reread_status == "recorded"
-                if recorded:
-                    result.rereads_recorded += 1
+            if reread_date:
+                reread_status = None
+                # Already annotated with this exact date on an earlier run.
+                already = (previous.get("reread_date") == reread_date
+                           and previous.get("reread_recorded"))
+                if already:
+                    reread_status = "already-recorded"
+                elif config.annotate_rereads and not config.dry_run:
+                    reread_status = _record_reread(config, duplicate_of, reread_date, item.get("url"))
+                    recorded = reread_status == "recorded"
+                    if recorded:
+                        result.rereads_recorded += 1
+                reread_fields = dict(reread_date=reread_date, reread_recorded=recorded,
+                                     reread_status=reread_status)
 
             if not config.dry_run:
                 state.record_item(
@@ -697,10 +738,10 @@ def _sync_one(item, config, state, url_index, client, owned_paths, orphans, resu
                     duplicate_of=duplicate_of,
                     url=item.get("url"),
                     updated_at=updated_at,
-                    reread_date=reread_date,
-                    reread_recorded=recorded,
-                    reread_status=reread_status,
+                    # Tonight's progress is what tomorrow's is compared with.
+                    progress=progress,
                     checked_at=to_iso(utcnow()),
+                    **reread_fields,
                 )
             log.info("Already in the archive as %s%s", duplicate_of,
                      f"; recorded a re-read on {reread_date}" if recorded else "")
