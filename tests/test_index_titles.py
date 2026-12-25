@@ -78,3 +78,23 @@ def test_a_title_that_is_not_text_is_left_alone():
     out = build_index.unescape_titles(df)
 
     assert out["title"].tolist() == ["Tom & Jerry", 1984, None]
+
+
+def test_dedupe_sees_the_unescaped_title(vault):
+    """Dedupe matches a Matter copy and an Instapaper copy by title, so it has to
+    see the real text. Mutation: unescape after dedupe and both rows survive."""
+    (vault / "matter").mkdir(parents=True)
+    (vault / "Archived").mkdir(parents=True)
+    (vault / "matter" / "m.md").write_text(
+        "---\ntitle: 'That’s the Point'\noriginal_url: \"https://example.com/m\"\n"
+        "source: matter\nmatter_id: itm_m\ndate_archived: 2026-08-03\nword_count: 900\n"
+        "---\n\nBody.\n", encoding="utf-8")
+    (vault / "Archived" / "i.md").write_text(
+        "---\ntitle: 'That&#8217;s the Point'\noriginal_url: \"https://example.com/i\"\n"
+        "instapaper_id: 4242\ndate_archived: 2026-08-01\nword_count: 900\n"
+        "---\n\nBody.\n", encoding="utf-8")
+
+    assert build_index.build_index() == 0
+
+    df = pd.read_parquet(build_index.INDEX_PATH)
+    assert df["source"].tolist() == ["matter"], "the Matter copy supersedes the Instapaper one"
