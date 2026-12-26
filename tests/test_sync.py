@@ -529,12 +529,14 @@ def test_recording_a_reread_is_idempotent(vault):
 
 
 def test_separate_rereads_accumulate(vault):
+    """The second read moves reading progress; a new updated_at alone would not
+    count (#36)."""
     original = write_instapaper_article(vault, "https://paulgraham.com/greatwork.html")
 
     run_sync(config_for(vault), client=FakeClient([
-        make_item(status="archive", updated_at="2026-05-12T09:00:00Z")]))
+        make_item(status="archive", updated_at="2026-05-12T09:00:00Z", reading_progress=0.4)]))
     run_sync(config_for(vault, full=True), client=FakeClient([
-        make_item(status="archive", updated_at="2026-07-04T09:00:00Z")]))
+        make_item(status="archive", updated_at="2026-07-04T09:00:00Z", reading_progress=1.0)]))
 
     after, _ = mapping.parse_markdown(original.read_text(encoding="utf-8"))
     assert after["matter_reread_at"] == ["2026-05-12", "2026-07-04"]
@@ -607,6 +609,197 @@ def test_a_dry_run_never_records_a_reread(vault):
     assert original.read_text(encoding="utf-8") == before
     assert result.duplicates == 1
     assert result.rereads_recorded == 0
+
+
+# ---- #36: Matter's background touches are not re-reads --------------------
+#
+# Matter moves `updated_at` on finished articles nobody opened: 33 to 48
+# archived items every night, round the clock, at reading progress 0.99 and up.
+# A new `updated_at` day is therefore no evidence of reading. Reading progress
+# moving is.
+
+GREATWORK = "https://paulgraham.com/greatwork.html"
+
+
+def _night(vault, updated_at, progress, **config):
+    return run_sync(config_for(vault, full=True, **config), client=FakeClient([
+        make_item(status="archive", updated_at=updated_at, reading_progress=progress),
+    ]))
+
+
+def _spy_on_annotation(monkeypatch):
+    """Every time the sync opens a matched file to record a re-read."""
+    import matter.sync as sync_module
+
+    opened = []
+    real = sync_module._record_reread
+
+    def spy(*args, **kwargs):
+        opened.append(args[1])
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(sync_module, "_record_reread", spy)
+    return opened
+
+
+def test_a_background_touch_is_not_a_reread(vault, monkeypatch):
+    """Gherkin, #36: updated_at changes with no change in reading progress, so no
+    re-read date is written and the file is not reopened on later nights."""
+    original = write_instapaper_article(vault, GREATWORK)
+    _night(vault, "2026-12-03T02:00:00Z", 0.9934)
+    after_first_night = original.read_bytes()
+
+    opened = _spy_on_annotation(monkeypatch)
+    for stamp in ("2026-12-04T05:10:00Z", "2026-12-05T13:40:00Z", "2026-12-06T22:05:00Z"):
+        result = _night(vault, stamp, 0.9934)
+        assert result.duplicates == 1
+        assert result.reread_candidates == 0, f"the touch on {stamp} was counted as reading"
+        assert result.rereads_recorded == 0
+
+    assert original.read_bytes() == after_first_night, "a touch wrote a re-read date"
+    assert opened == [], "the matched file was reopened on a night with no reading"
+
+
+def test_progress_noise_under_one_point_is_not_a_reread(vault, monkeypatch):
+    """Touches can nudge progress without anyone reading: in 94 nightly queue
+    snapshots, 4 touches moved it by under a point. Mutation: drop the
+    threshold and this forward nudge becomes a date."""
+    original = write_instapaper_article(vault, GREATWORK)
+    _night(vault, "2026-12-03T02:00:00Z", 0.9871)
+    after_first_night = original.read_bytes()
+
+    opened = _spy_on_annotation(monkeypatch)
+    result = _night(vault, "2026-12-04T05:10:00Z", 0.9934)
+
+    assert result.reread_candidates == 0
+    assert original.read_bytes() == after_first_night
+    assert opened == []
+
+
+def test_a_restart_is_not_a_read_but_the_reading_after_it_is(vault):
+    """The one reading signal Matter gives for an article it already holds as
+    read: progress moving forward. A restart (1.0 back to 0.1) is not reading
+    in itself; the night progress climbs again is, dated that night.
+    Mutations: count backward moves, or never count later moves."""
+    original = write_instapaper_article(vault, GREATWORK)
+    _night(vault, "2026-12-03T02:00:00Z", 1.0)
+
+    restart = _night(vault, "2026-12-08T21:30:00Z", 0.1)
+    assert restart.reread_candidates == 0, "going back to the start is not a read"
+
+    result = _night(vault, "2026-12-09T21:30:00Z", 0.8)
+
+    assert result.reread_candidates == 1
+    assert result.rereads_recorded == 1
+    after, _ = mapping.parse_markdown(original.read_text(encoding="utf-8"))
+    assert after["matter_reread_at"] == ["2026-12-03", "2026-12-09"]
+
+
+def test_backward_moves_count_when_the_setting_says_so(vault, monkeypatch):
+    """REREAD_COUNTS_BACKWARD_MOVES is one of Adam's open questions on PR #37;
+    flipping it must be the whole change. Mutation: ignore the setting."""
+    import matter.sync as sync_module
+
+    monkeypatch.setattr(sync_module, "REREAD_COUNTS_BACKWARD_MOVES", True)
+    original = write_instapaper_article(vault, GREATWORK)
+    _night(vault, "2026-12-03T02:00:00Z", 1.0)
+
+    result = _night(vault, "2026-12-08T21:30:00Z", 0.1)
+
+    assert result.rereads_recorded == 1
+    after, _ = mapping.parse_markdown(original.read_text(encoding="utf-8"))
+    assert after["matter_reread_at"] == ["2026-12-03", "2026-12-08"]
+
+
+def test_one_real_move_among_quiet_nights_writes_exactly_one_date(vault):
+    """Night 1 sets the baseline, night 2 is a touch, night 3 progress really
+    moves, night 4 is a touch again. Read back from the file the sync writes.
+    Mutation: keep the first night's progress as the baseline for good
+    (progress=previous.get("progress", progress)) and night 4 writes a date."""
+    original = write_instapaper_article(vault, GREATWORK)
+
+    def dates():
+        after, _ = mapping.parse_markdown(original.read_text(encoding="utf-8"))
+        return after.get("matter_reread_at")
+
+    _night(vault, "2026-12-01T03:00:00Z", 0.2)
+    assert dates() == ["2026-12-01"], "first sight, as before #36"
+    _night(vault, "2026-12-02T03:00:00Z", 0.2)
+    assert dates() == ["2026-12-01"], "night 2: a touch wrote a date"
+    _night(vault, "2026-12-03T03:00:00Z", 0.6)
+    assert dates() == ["2026-12-01", "2026-12-03"], "night 3: the real move was missed"
+    _night(vault, "2026-12-04T03:00:00Z", 0.6)
+    assert dates() == ["2026-12-01", "2026-12-03"], "night 4: a touch wrote a date"
+
+
+def test_a_night_with_no_progress_keeps_the_last_known_value(vault):
+    """Matter sending no progress one night must not wipe the baseline, or the
+    next night's real read has nothing to compare with. Mutation: store the
+    missing value and the night-3 read is lost."""
+    original = write_instapaper_article(vault, GREATWORK)
+    _night(vault, "2026-12-01T03:00:00Z", 0.2)
+
+    _night(vault, "2026-12-02T03:00:00Z", None)
+    record = SyncState.load(vault / ".matter_manifest.json").get_item("itm_abc123")
+    assert record["progress"] == 0.2
+
+    result = _night(vault, "2026-12-03T03:00:00Z", 0.7)
+    assert result.rereads_recorded == 1
+    after, _ = mapping.parse_markdown(original.read_text(encoding="utf-8"))
+    assert after["matter_reread_at"] == ["2026-12-01", "2026-12-03"]
+
+
+def test_a_record_from_before_the_fix_starts_a_baseline_not_a_reread(vault):
+    """Every manifest record written before #36 has no progress. Deploy night
+    must not read that absence as movement, for every match at once (680 in
+    the 25 Dec 2026 heartbeat). The cost: a real read that night is lost."""
+    original = write_instapaper_article(vault, GREATWORK)
+    _night(vault, "2026-12-03T02:00:00Z", 0.99)
+    state = SyncState.load(vault / ".matter_manifest.json")
+    state.items["itm_abc123"].pop("progress", None)
+    state.save()
+    after_first_night = original.read_bytes()
+
+    result = _night(vault, "2026-12-04T05:10:00Z", 0.99)
+
+    assert result.reread_candidates == 0
+    assert original.read_bytes() == after_first_night
+    record = SyncState.load(vault / ".matter_manifest.json").get_item("itm_abc123")
+    assert record["progress"] == 0.99, "tonight's progress is the baseline for tomorrow"
+
+
+def test_a_quiet_night_keeps_the_last_refusal_reason(vault):
+    """A night with no reading has nothing to say about the annotation, so it
+    must not wipe the reason the last one was refused."""
+    damaged = vault / "2019-04-01 – Damaged.md"
+    damaged.write_bytes(
+        b'---\ntitle: "Damaged"\noriginal_url: "https://paulgraham.com/greatwork.html"\n'
+        b"---\n\nBody with a bad byte: \xff\xfe\n"
+    )
+    _night(vault, "2026-12-03T02:00:00Z", 0.99)
+
+    _night(vault, "2026-12-04T05:10:00Z", 0.99)
+
+    record = SyncState.load(vault / ".matter_manifest.json").get_item("itm_abc123")
+    assert record["reread_status"] == "encoding-damaged"
+    assert record["updated_at"] == "2026-12-04T05:10:00Z"
+
+
+def test_nothing_that_counts_reading_reads_the_reread_data():
+    """Gherkin, #36: no summary, stat or page counts the dates already written.
+
+    The index still carries `reread_count`, so this pins every reader of the
+    index and the vault: the site, the dashboard and the weekly synthesis."""
+    repo = Path(__file__).resolve().parents[1]
+    readers = [*sorted((repo / "site").glob("*.py")),
+               *sorted((repo / "site").glob("*.js")),
+               repo / "dashboard" / "app.py",
+               *sorted((repo / "scripts" / "core").glob("weekly_synthesis*.py"))]
+    assert len(readers) > 5, "the reader list went missing"
+    offenders = [p.relative_to(repo).as_posix() for p in readers
+                 if any(term in p.read_text(encoding="utf-8").lower()
+                        for term in ("reread", "re_read"))]
+    assert offenders == [], f"re-read data is read by {offenders}; see #36 before counting it"
 
 
 def test_files_can_be_written_flat_alongside_the_instapaper_articles(vault):
@@ -1122,16 +1315,22 @@ def test_a_queue_only_listing_does_not_license_claims_about_the_archive(vault):
 
 
 def test_an_already_recorded_reread_is_not_re_read_from_disk_every_night(vault):
-    """998 matched files on an external drive, opened nightly to learn nothing."""
+    """998 matched files on an external drive, opened nightly to learn nothing.
+
+    Since #36 a quiet night never gets this far (see the touch tests above); the
+    short-circuit is for a second reading signal on a day already recorded."""
     original = write_instapaper_article(vault, "https://paulgraham.com/greatwork.html")
-    item = make_item(status="archive", updated_at="2026-05-12T09:00:00Z")
+    item = make_item(status="archive", updated_at="2026-05-12T09:00:00Z", reading_progress=0.3)
 
     first = run_sync(config_for(vault, full=True), client=FakeClient([item]))
     assert first.rereads_recorded == 1
 
     mtime_before = original.stat().st_mtime_ns
-    second = run_sync(config_for(vault, full=True), client=FakeClient([item]))
+    later_that_day = make_item(status="archive", updated_at="2026-05-12T21:00:00Z",
+                               reading_progress=0.9)
+    second = run_sync(config_for(vault, full=True), client=FakeClient([later_that_day]))
 
+    assert second.reread_candidates == 1
     assert second.rereads_recorded == 0
     assert original.stat().st_mtime_ns == mtime_before, "the file was not rewritten"
     record = SyncState.load(vault / ".matter_manifest.json").get_item("itm_abc123")

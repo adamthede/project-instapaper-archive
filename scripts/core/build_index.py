@@ -51,6 +51,7 @@ _IMPORTS_STARTED = time.monotonic()
 
 import argparse  # noqa: E402
 import hashlib  # noqa: E402
+import html  # noqa: E402
 import importlib.metadata  # noqa: E402
 import inspect  # noqa: E402
 import json  # noqa: E402
@@ -75,6 +76,9 @@ import taxonomy  # noqa: E402
 # library only and import-safe anywhere; this module is the heavy side.
 sys.path.insert(1, str(Path(__file__).resolve().parents[1]))
 from matter import index_status  # noqa: E402
+# Vault subdirectories this pipeline WRITES to, which must never be read back
+# in as articles. Owned by vaultindex for the same reason (issue #16).
+from matter.vaultindex import NON_ARTICLE_DIRS  # noqa: E402
 
 # Load environment variables from .env if present
 load_dotenv()
@@ -97,10 +101,6 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 DATA_DIR = REPO_ROOT / "data"
 INDEX_PATH = DATA_DIR / "archive_index.parquet"
 TAXONOMY_PATH = DATA_DIR / "taxonomy" / "v1.yaml"
-
-# Vault subdirectories this pipeline WRITES to, which must never be read back
-# in as articles. Keep in sync with the same-named set in matter/vaultindex.py.
-NON_ARTICLE_DIRS = {"synthesis"}
 
 def parse_article(file_path):
     """
@@ -445,6 +445,18 @@ def _write_index(df, index_path):
         raise
 
 
+def unescape_titles(df):
+    """Turn HTML entities left in titles back into text (issue #23).
+
+    Some exporters stored titles as HTML, so "that&#8217;s" reached the site
+    literally. Once, not until nothing changes: "&amp;#8217;" is somebody
+    writing about the entity. Done here rather than in parse_article so the
+    per-file cache stays valid; changing parse_article forces a full walk.
+    """
+    df["title"] = df["title"].map(lambda t: html.unescape(t) if isinstance(t, str) else t)
+    return df
+
+
 def _norm_title_key(t):
     import re as _re
     return _re.sub(r"[^a-z0-9]+", " ", str(t or "").lower()).strip()
@@ -642,6 +654,8 @@ def build_index(full=False):
     df["date_saved"] = pd.to_datetime(df["date_saved"])
     df["date_archived"] = pd.to_datetime(df["date_archived"])
 
+    # Before dedupe, which matches Matter and Instapaper copies by title.
+    df = unescape_titles(df)
     df = dedupe_articles(df)
 
     # Fabricated entity clusters, killed at the source. Scrubbed AFTER dedupe
